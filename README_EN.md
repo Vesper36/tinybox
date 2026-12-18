@@ -14,15 +14,22 @@
 
 TinyBox is a pure-Bash deployment and management tool for [sing-box](https://github.com/SagerNet/sing-box). A single command detects the environment, tunes the system, installs the core, configures protocols, builds subscriptions and opens firewall ports. Day-to-day management happens in the `tinybox` (or `tb`) menu. It only manages files and services it created, coexists with other proxies on the same machine, and leaves the system as it found it when uninstalled.
 
+**Why TinyBox**: multi-user quotas, traffic accounting, health checks, Telegram notifications, WARP routing, port hopping and multi-server subscriptions in one Bash tool, while **the only resident processes are sing-box itself and a ~1 MB busybox subscription server**: no web panel, no database, no resident nginx / cloudflared. Traffic is counted by kernel nftables counters and background work runs from a systemd timer every 5 minutes. On a 925 MB VPS with 5 protocols, 3 users and WARP routing enabled, sing-box used about 56-58 MB RSS.
+
 ## Contents
 
 - [Features](#features)
+- [Compared with similar tools](#compared-with-similar-tools)
 - [Supported systems](#supported-systems)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Panel](#panel)
 - [Command line](#command-line)
 - [Subscriptions and clients](#subscriptions-and-clients)
+- [Users and traffic](#users-and-traffic)
+- [Monitoring and notifications](#monitoring-and-notifications)
+- [Unlock checks, WARP and port hopping](#unlock-checks-warp-and-port-hopping)
+- [Updates, snapshots and rollback](#updates-snapshots-and-rollback)
 - [Domain and HTTPS](#domain-and-https)
 - [NAT VPS](#nat-vps)
 - [Optimization](#optimization)
@@ -34,18 +41,56 @@ TinyBox is a pure-Bash deployment and management tool for [sing-box](https://git
 
 ## Features
 
+**Deployment**
 - **Two protocols by default**: VLESS + Reality + Vision (TCP 443) and Hysteria2 (UDP 443, Salamander obfuscation, self-signed certificate pinned with `pinSHA256`).
-- **Optional protocols**: TUIC v5, Shadowsocks-2022 (good for NAT boxes and relays), VLESS-WS-TLS behind a CDN (needs a domain).
-- **Three subscription formats**: universal base64, Clash Meta / mihomo YAML (fake-ip, IPv6 off, China-direct rules, proxy groups) and a sing-box client profile (TUN + fake-ip).
-- **Subscription server**: random high port plus a random 32-hex path; busybox httpd (about 1 MB RAM) when available, Caddy otherwise; HTTPS once a domain is set.
-- **Domain mode**: DNS verification, certificates through acme.sh HTTP-01, the Cloudflare DNS API, or Caddy; Hysteria2 / TUIC switch to the real certificate (no `insecure`); optional HTTP to HTTPS redirect.
+- **Optional protocols**: TUIC v5, Shadowsocks-2022 (good for NAT boxes and relays), AnyTLS, VLESS-WS-TLS behind a CDN (needs a domain).
+- **Reality target picked by measurement**: candidates are tested from the server for TLS 1.3 + HTTP/2 and the fastest handshake wins; `tinybox sni` re-tests and switches at any time.
 - **Environment aware**: OS, package manager, init system (systemd / OpenRC), CPU architecture, virtualization (KVM / OpenVZ / LXC / incus / Docker), RAM, disk, IPv4 / IPv6, NAT, BBR support and ports in use.
 - **Low-memory mode**: `GOMEMLIMIT` and systemd `MemoryMax` scaled to RAM, suited to machines from 128 MB.
 - **Revertible tuning**: BBR + fq, TCP buffers scaled by RAM, swap on small machines, journald cap, file descriptor limits; restricted items are skipped inside containers; `tinybox optimize --revert` undoes everything.
-- **Privacy first**: sing-box logging is off by default; BitTorrent and private-address blocking; configurable server DNS (for example an unlock DNS).
-- **Safe updates**: sing-box comes from the official GitHub releases with SHA256 verification and is rolled back if the config check fails after an update.
-- **Full lifecycle**: add/remove protocols, change ports, rename nodes, rotate the subscription path, regenerate keys, backup/restore, clean uninstall.
+
+**Subscriptions**
+- **One URL for every client**: `…/<token>/` returns Clash Meta / mihomo YAML, a sing-box profile or base64 depending on the User-Agent; the fixed file URLs keep working.
+- **Usage in the client**: users with a quota or expiry get a `Subscription-Userinfo` header, so clients that support it show usage and expiry.
+- **Scanner resistant**: random high port plus a 128-bit random path, 404 for anything else; optional IP allow-list (`tinybox sub-allow`); HTTPS once a domain is set.
+- **Several servers, one subscription**: `tinybox merge add <other server's URL>` merges its nodes, refreshed hourly; an unreachable server keeps its last copy.
+
+**Users and traffic**
+- **Multiple users**: own UUID / password and subscription URL per user; traffic quota, expiry date, monthly reset day; disabled automatically on quota or expiry and re-enabled when the block no longer applies.
+- **Traffic accounting without a daemon**: one routing mark per user counted by kernel nftables counters, per user and per node (`tinybox traffic`).
+
+**Operations**
+- **Status dashboard**: uptime, memory, listening state and traffic per node, usage per user (`tinybox status`).
+- **Health checks**: every 5 minutes the service and every port are checked; problems are re-checked, then the config is validated and the service restarted; certificate expiry warnings.
+- **Telegram notifications**: service down, certificate expiring, user over quota / expired, daily report, each event switchable.
+- **Safe updates**: sing-box archives are verified against the official SHA256 and rolled back when the config check or the start fails; script updates take a snapshot first and roll back on failure; `tinybox snapshot` for manual snapshots.
+
+**Routing**
+- **Availability check**: ChatGPT, Claude, Gemini, Netflix, Disney+, YouTube Premium, TikTok, from the server exit and from WARP.
+- **WARP routing**: only the services you choose (e.g. OpenAI, Claude, Gemini, Netflix) leave through Cloudflare WARP, using sing-box's built-in WireGuard with no extra process; a custom unlock DNS works too.
+- **Hysteria2 port hopping**: nftables forwards a UDP range, skips ports in use, survives reboots, and is written into links, mihomo and sing-box profiles.
+- **Privacy first**: sing-box logging off by default; BitTorrent and private-address blocking; configurable server DNS.
+
+**Everything else**
+- **Full lifecycle**: add/remove protocols, change ports, rename nodes, rotate the subscription path, regenerate keys, backup/restore, clean uninstall (timer and nftables table included).
 - **Bilingual**: Chinese by default; English when the locale is English or with `--lang en`.
+
+## Compared with similar tools
+
+Similar tools come in two kinds: Bash one-click scripts (such as fscarmen/sing-box, 233boy/sing-box, mack-a/v2ray-agent) and web panels with a database (such as 3x-ui, s-ui). TinyBox keeps the footprint of a script while adding the user, traffic and operations features panels are known for, without adding resident processes.
+
+| Capability | How TinyBox does it | Extra resident cost |
+| --- | --- | --- |
+| Users, quotas, expiry | users live in the same sing-box inbounds; the timer disables and re-enables them | none |
+| Traffic accounting | one routing mark per user, counted by kernel nftables | none |
+| Subscription format by client | a small sh CGI under busybox httpd (header matchers under Caddy) | none (same ~1 MB server as 1.0) |
+| Health checks, Telegram | systemd timer / cron, about 1-2 s every 5 minutes | none |
+| WARP routing | sing-box's built-in WireGuard endpoint | no new process |
+| Port hopping | a private nftables table, restored before the service starts | none |
+| Multi-server subscription | remote subscriptions fetched hourly and cached | none |
+| Update rollback | snapshot before updating, automatic restore on failure | none |
+
+Deliberately left out: a web panel and database, a dozen protocols at once, resident nginx / cloudflared, per-IP device limits. If you need those, the projects above are a better fit. Notes on each project (Chinese): [docs/comparison.md](docs/comparison.md).
 
 ## Supported systems
 
@@ -98,8 +143,8 @@ See [docs/quick-start.md](docs/quick-start.md) (Chinese).
 Run `tinybox` without arguments:
 
 ```text
-  v1.0.0  sing-box 1.14.10  |  Proxy running  |  203.0.113.10
-  Protocols: reality,hy2,tuic,ss
+  v1.1.0  sing-box 1.14.10  |  Proxy running  |  203.0.113.10
+  Protocols: reality,hy2,tuic,ss,anytls  |  Users: 3
 ------------------------------------------------------------
    1) Install / reinstall
    2) Show nodes & subscription
@@ -116,6 +161,9 @@ Run `tinybox` without arguments:
   13) Update sing-box
   14) Backup / restore
   15) Uninstall
+  16) Users (quota / expiry)
+  17) Traffic / health / notifications
+  18) Tools: Reality target / unlock / WARP / hopping / merge / snapshots
    0) Exit
 ------------------------------------------------------------
 ? Choose:
@@ -125,22 +173,33 @@ Run `tinybox` without arguments:
 
 ```text
 == Status ==
-  TinyBox          1.0.0
+  TinyBox          1.1.0
   sing-box         1.14.10
-  Proxy            running
+  Proxy            running  up 2d 4h
   Subscription     running (busybox)
-  RSS              52.3 MB
+  Timer            running
+  RSS              56.3 MB   (system 552 / 925 MB)
   Memory limit     220MiB 500M
   BBR              bbr
   DNS              1.1.1.1
   Logs             off
   Link host        203.0.113.10
+  Port hopping     20000-20999 -> 443
+  WARP             openai,claude,gemini
+  Accounting       on
 
-  UK-Tiny-Reality        VLESS-Reality-Vision     443    tcp:listen
-  UK-Tiny-Hy2            Hysteria2                443    udp:listen
-  UK-Tiny-TUIC           TUIC v5                  28850  udp:listen
-  UK-Tiny-SS2022         Shadowsocks-2022         41861  tcp:listen udp:listen
+  Node                   Protocols                Port   State                  Traffic
+  UK-Tiny-Reality        VLESS-Reality-Vision     443    tcp:listen             15.92 GB
+  UK-Tiny-Hy2            Hysteria2                443    udp:listen             16.49 GB
+  UK-Tiny-TUIC           TUIC v5                  28850  udp:listen             1.02 GB
+  UK-Tiny-SS2022         Shadowsocks-2022         41861  tcp:listen udp:listen  3.90 GB
+  UK-Tiny-AnyTLS         AnyTLS                   37254  tcp:listen             1.96 GB
   subscription           busybox                  45253  tcp:listen
+
+  User                   State        Used (since 2026-12-01)
+  default                owner        17.42 GB
+  alice                  active       11.62 GB / 100 GB
+  bob                    expired      2.10 GB
 ```
 
 ## Command line
@@ -149,7 +208,7 @@ Run `tinybox` without arguments:
 | --- | --- |
 | `tinybox install [options]` | install or reinstall (keys and ports are kept) |
 | `tinybox sub [--qr]` | share links and subscription URLs (optionally as QR codes) |
-| `tinybox add <proto> [port]` / `remove <proto>` | enable / disable `reality` `hy2` `tuic` `ss` `ws` |
+| `tinybox add <proto> [port]` / `remove <proto>` | enable / disable `reality` `hy2` `tuic` `ss` `anytls` `ws` |
 | `tinybox port <proto> <port>` | change a port |
 | `tinybox rename <proto> <name>` / `rename --prefix <prefix>` | rename one node / all nodes |
 | `tinybox domain set <domain> [--method http\|cloudflare\|caddy]` | domain and certificate |
@@ -158,9 +217,20 @@ Run `tinybox` without arguments:
 | `tinybox log on\|off` / `low-mem auto\|on\|off` | logging / low-memory mode |
 | `tinybox rotate-token` / `regen-keys` | new subscription path / new keys |
 | `tinybox host <host>\|auto` | address used in links (e.g. a DDNS name) |
+| `tinybox user list\|add\|show\|set\|enable\|disable\|reset\|rotate\|del` | users, quotas, expiry |
+| `tinybox traffic [show\|reset\|on\|off]` | usage per user / per node |
+| `tinybox health` | health check now (restarts what is down) |
+| `tinybox notify tg <token> <chat id>` / `test` / `events` / `report-hour` / `off` | Telegram notifications |
+| `tinybox sni [test\|auto\|set domain]` | measure and pick the Reality target |
+| `tinybox unlock [--warp]` | availability of streaming services and ChatGPT / Claude / Gemini |
+| `tinybox warp on [services]\|off\|services\|domains\|status` | WARP routing for selected services |
+| `tinybox hop <start-end>\|off` | Hysteria2 port hopping |
+| `tinybox merge add <url> [--prefix P]` / `list` / `remove N` / `refresh` | merge other servers into this subscription |
+| `tinybox sub-allow <cidr,…>\|off` | subscription allow-list |
+| `tinybox snapshot list\|create\|restore N` | configuration snapshots |
 | `tinybox status` / `logs [-f]` / `speedtest` / `env` | status / logs / speed test / environment |
 | `tinybox optimize [--revert\|--status]` / `ssh` | tuning / SSH hardening submenu |
-| `tinybox update` / `update-core` | update TinyBox / update sing-box |
+| `tinybox update` / `update-core` | update TinyBox (snapshot first, automatic rollback) / update sing-box (rolled back when the check or start fails) |
 | `tinybox backup [file]` / `restore <file>` | backup / restore |
 | `tinybox uninstall [--yes] [--purge]` | uninstall |
 
@@ -168,7 +238,7 @@ Install options:
 
 | Option | Meaning |
 | --- | --- |
-| `--protocols reality,hy2,tuic,ss,ws` | protocols to enable (default `reality,hy2`) |
+| `--protocols reality,hy2,tuic,ss,anytls,ws` | protocols to enable (default `reality,hy2`) |
 | `--name NAME` | node name prefix (default: hostname) giving `NAME-Reality`, `NAME-Hy2`, … |
 | `--dns DNS` | server DNS |
 | `--sni HOST` | Reality target (default: probe for a site with TLS 1.3 + H2) |
@@ -178,6 +248,8 @@ Install options:
 | `--low-mem auto\|on\|off` | low-memory mode (auto: on at 1 GB RAM or less) |
 | `--optimize` / `--no-optimize` | apply tuning or not (asked interactively; applied with `--yes`) |
 | `--block-bt 0\|1` / `--block-private 0\|1` | blocking rules (both default to 1) |
+| `--hop 20000-20999` | enable Hysteria2 port hopping |
+| `--no-traffic` | do not enable traffic accounting |
 | `--log` | enable sing-box logging |
 | `--regen` | regenerate all keys on reinstall |
 | `--yes` | non-interactive, defaults everywhere |
@@ -185,8 +257,11 @@ Install options:
 
 ## Subscriptions and clients
 
+Use the first URL: it returns the right format for each client.
+
 | URL | For |
 | --- | --- |
+| `http(s)://HOST:PORT/<token>/` | auto: Clash-family clients get YAML, sing-box gets JSON, everything else base64 (`?format=` overrides) |
 | `http(s)://HOST:PORT/<token>/sub` | universal base64: v2rayN, v2rayNG, Shadowrocket, NekoBox, Sub-Store |
 | `http(s)://HOST:PORT/<token>/clash.yaml` | Clash Verge Rev, mihomo, FlClash, Stash |
 | `http(s)://HOST:PORT/<token>/singbox.json` | official sing-box clients (SFA / SFI / SFM, 1.12 or newer) |
@@ -201,6 +276,54 @@ Install options:
 | **Sub-Store** | new single subscription, type remote, `…/sub` |
 | **NekoBox** | Groups → New group → type Subscription → `…/sub` |
 | **Stash** | Configurations → Download from URL → `…/clash.yaml` |
+
+Merge several servers into one subscription:
+
+```bash
+tinybox merge add http://203.0.113.20:41234/<token>/ --prefix JP
+```
+
+## Users and traffic
+
+```bash
+tinybox user add alice --quota 100 --expire 2027-06-30   # 100 GB, expiry date
+tinybox user add bob --expire 30d --reset-day 1          # 30 days, usage reset on the 1st
+tinybox user show alice --qr                             # links, personal subscription URL, QR
+tinybox user list
+tinybox traffic
+```
+
+- Every user has their own credentials and subscription URL and shares the same ports; Shadowsocks-2022 is owner-only.
+- Over quota or past expiry means disabled automatically; raising the quota, extending the expiry or the monthly reset re-enables.
+- Usage is counted by kernel nftables counters in TinyBox's own `inet tinybox` table (existing rules are not touched), with no daemon and no database. Some containers do not allow nftables; users still work there, without usage figures.
+
+## Monitoring and notifications
+
+- `tinybox status`: uptime, memory, listening state and traffic per node, usage per user.
+- The `tinybox-tick` timer runs every 5 minutes: usage collection, quota / expiry enforcement, health check (re-checked, then restart), certificate expiry warning, merged-subscription refresh.
+- Telegram: `tinybox notify tg <bot token> <chat id>`; events: service down, certificate expiring, user over quota / expired, daily report.
+
+## Unlock checks, WARP and port hopping
+
+```bash
+tinybox sni                    # measure Reality candidates; tinybox sni auto applies the fastest
+tinybox unlock                 # ChatGPT / Claude / Gemini / Netflix / Disney+ / YouTube / TikTok
+tinybox warp on openai,claude,gemini,netflix   # only these services leave through WARP
+tinybox unlock --warp          # check again through the WARP exit
+tinybox hop 20000-20999        # Hysteria2 port hopping
+```
+
+## Updates, snapshots and rollback
+
+```bash
+tinybox update                 # snapshot first; rolled back if the new version cannot rebuild or start
+tinybox snapshot list
+tinybox snapshot restore 1
+```
+
+Updating from 1.0 keeps UUIDs, passwords, keys, ports and subscription URLs unchanged; clients need no action.
+
+Detailed guides (Chinese): [users](docs/users.md), [monitoring](docs/monitoring.md), [routing](docs/routing.md), [subscriptions](docs/subscription.md).
 
 ## Domain and HTTPS
 
@@ -241,7 +364,7 @@ Changes live in their own files (`/etc/sysctl.d/99-tinybox.conf`, …) with orig
 ## Security and privacy
 
 - **No logs** by default (`log.disabled`); turn on with `tinybox log on` only while debugging.
-- **Unguessable subscription** path (128-bit random) on a random port; `tinybox rotate-token` invalidates a leaked URL.
+- **Unguessable subscription** path (128-bit random) on a random port; `tinybox rotate-token` (or `tinybox user rotate` for a user) invalidates a leaked URL; `tinybox sub-allow` restricts who may fetch it.
 - **Certificate pinning** without a domain: `pinSHA256` in Hysteria2 links, `fingerprint` for mihomo, the certificate embedded in the sing-box profile.
 - **Leak prevention**: use the client in TUN mode with fake-ip and IPv6 disabled; the generated mihomo and sing-box profiles do this.
 - **Abuse prevention**: BitTorrent and connections to private addresses are rejected by default.
@@ -262,7 +385,7 @@ Changes live in their own files (`/etc/sysctl.d/99-tinybox.conf`, …) with orig
 tinybox uninstall
 ```
 
-Stops and removes the services TinyBox created, closes the firewall ports it opened, reverts tuning, removes certificates and the acme.sh schedule, and deletes `/etc/tinybox`. Generic packages installed through the package manager (curl, jq, …) are kept.
+Stops and removes the services and timer TinyBox created, deletes its nftables table, closes the firewall ports it opened, reverts tuning, removes certificates and the acme.sh schedule, and deletes `/etc/tinybox`. Generic packages installed through the package manager (curl, jq, …) are kept.
 
 ## Disclaimer
 

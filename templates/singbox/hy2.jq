@@ -1,12 +1,11 @@
 # Hysteria2 (UDP) with Salamander obfuscation
+# Inputs: $users (array of {name, password})
 {
   type: "hysteria2",
   tag: "hy2",
   listen: $listen,
   listen_port: ($port | tonumber),
-  users: [
-    { name: "tinybox", password: $password }
-  ],
+  users: ($users | map({ name, password })),
   obfs: { type: "salamander", password: $obfs },
   tls: {
     enabled: true,

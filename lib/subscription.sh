@@ -15,15 +15,19 @@ node_link() { # PROTO
             printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s\n' \
                 "$UUID" "$host" "$REALITY_PORT" "$REALITY_SNI" "$REALITY_PUBKEY" "$REALITY_SID" "$name" ;;
         hy2)
-            local pin=''
+            local pin='' hop=''
             [[ $ins == 1 ]] && pin="&pinSHA256=${SELF_FP}"
-            printf 'hysteria2://%s@%s:%s/?sni=%s&obfs=salamander&obfs-password=%s&insecure=%s%s#%s\n' \
-                "$(urlencode "$HY2_PASS")" "$host" "$HY2_PORT" "$sni" "$(urlencode "$HY2_OBFS")" "$ins" "$pin" "$name" ;;
+            [[ -n ${HY2_HOP:-} ]] && hop="&mport=${HY2_HOP}"
+            printf 'hysteria2://%s@%s:%s/?sni=%s&obfs=salamander&obfs-password=%s&insecure=%s%s%s#%s\n' \
+                "$(urlencode "$HY2_PASS")" "$host" "$HY2_PORT" "$sni" "$(urlencode "$HY2_OBFS")" "$ins" "$pin" "$hop" "$name" ;;
         tuic)
             printf 'tuic://%s:%s@%s:%s?sni=%s&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=%s#%s\n' \
                 "$UUID" "$(urlencode "$TUIC_PASS")" "$host" "$TUIC_PORT" "$sni" "$ins" "$name" ;;
         ss)
             printf 'ss://%s:%s@%s:%s#%s\n' "$SS_METHOD" "$(urlencode "$SS_PASS")" "$host" "$SS_PORT" "$name" ;;
+        anytls)
+            printf 'anytls://%s@%s:%s?sni=%s&insecure=%s#%s\n' \
+                "$(urlencode "$ANYTLS_PASS")" "$host" "$ANYTLS_PORT" "$sni" "$ins" "$name" ;;
         ws)
             local addr=${WS_CDN_ADDR:-$DOMAIN}
             [[ $addr == *:* ]] && addr="[$addr]"
@@ -33,6 +37,9 @@ node_link() { # PROTO
 }
 
 all_links() { local p; for p in $(proto_list_enabled); do node_link "$p"; done; }
+
+# links for the owner's subscription: local nodes plus merged remote servers
+owner_links() { all_links; merge_links; }
 
 # ---------- mihomo / Clash Meta ----------
 yq_str() { printf '"%s"' "${1//\"/\\\"}"; }
@@ -69,6 +76,20 @@ EOF
     alpn: [h3]
     obfs: salamander
     obfs-password: $(yq_str "$HY2_OBFS")
+    skip-cert-verify: $([[ $ins == 1 ]] && echo true || echo false)
+EOF
+            [[ $ins == 1 ]] && echo "    fingerprint: $SELF_FP"
+            [[ -n ${HY2_HOP:-} ]] && printf '    ports: %s\n    hop-interval: 30\n' "$HY2_HOP"
+        ;;
+        anytls) cat <<EOF
+  - name: $name
+    type: anytls
+    server: $server
+    port: $ANYTLS_PORT
+    password: $(yq_str "$ANYTLS_PASS")
+    client-fingerprint: chrome
+    udp: true
+    sni: $sni
     skip-cert-verify: $([[ $ins == 1 ]] && echo true || echo false)
 EOF
             [[ $ins == 1 ]] && echo "    fingerprint: $SELF_FP"
@@ -122,12 +143,18 @@ EOF
     return 0
 }
 
-clash_config() {
-    local p proxies='' names=''
+clash_config() { # [owner]
+    local p proxies='' names='' extra
     for p in $(proto_list_enabled); do
         proxies+=$(clash_proxy "$p")$'\n'
         names+="      - $(yq_str "$(proto_name "$p")")"$'\n'
     done
+    if [[ ${1:-} == owner ]]; then
+        extra=$(merge_clash_proxies)
+        [[ -n $extra ]] && proxies+=$extra$'\n'
+        extra=$(merge_names | while IFS= read -r n; do printf '      - %s\n' "$(yq_str "$n")"; done)
+        [[ -n $extra ]] && names+=$extra$'\n'
+    fi
     local tpl; tpl=$(<"$TB_HOME/templates/clash/mihomo.yaml")
     tpl=${tpl//"{{PROXIES}}"/"${proxies%$'\n'}"}
     tpl=${tpl//"{{PROXY_NAMES}}"/"${names%$'\n'}"}
@@ -152,9 +179,14 @@ sb_client_outbound() { # PROTO
                        reality:{enabled:true, public_key:$pbk, short_id:$sid}}}' ;;
         hy2)
             jq -nc --arg tag "$tag" --arg s "$server" --argjson port "$HY2_PORT" --arg pw "$HY2_PASS" --arg obfs "$HY2_OBFS" \
-                --argjson tls "$tlsj" \
+                --argjson tls "$tlsj" --arg hop "${HY2_HOP:-}" \
                 '{type:"hysteria2", tag:$tag, server:$s, server_port:$port, password:$pw,
-                  obfs:{type:"salamander", password:$obfs}, tls:$tls}' ;;
+                  obfs:{type:"salamander", password:$obfs}, tls:$tls}
+                 + (if $hop != "" then {server_ports:[($hop | sub("-"; ":"))], hop_interval:"30s"} else {} end)' ;;
+        anytls)
+            jq -nc --arg tag "$tag" --arg s "$server" --argjson port "$ANYTLS_PORT" --arg pw "$ANYTLS_PASS" \
+                --argjson tls "$(jq -c 'del(.alpn)' <<<"$tlsj")" \
+                '{type:"anytls", tag:$tag, server:$s, server_port:$port, password:$pw, tls:$tls}' ;;
         tuic)
             jq -nc --arg tag "$tag" --arg s "$server" --argjson port "$TUIC_PORT" --arg uuid "$UUID" --arg pw "$TUIC_PASS" \
                 --argjson tls "$tlsj" \
@@ -172,38 +204,76 @@ sb_client_outbound() { # PROTO
     esac
 }
 
-singbox_client_config() {
+singbox_client_config() { # [owner]
     local p obs='[]' tags='[]' ob
     for p in $(proto_list_enabled); do
         ob=$(sb_client_outbound "$p")
         obs=$(jq -c --argjson o "$ob" '. + [$o]' <<<"$obs")
         tags=$(jq -c --arg t "$(proto_name "$p")" '. + [$t]' <<<"$tags")
     done
+    if [[ ${1:-} == owner ]]; then
+        obs=$(jq -c --argjson m "$(merge_sb_outbounds)" '. + $m' <<<"$obs")
+        tags=$(jq -c '[.[].tag]' <<<"$obs")
+    fi
     jq -n --argjson nodes "$obs" --argjson tags "$tags" -f "$TB_HOME/templates/singbox/client.jq"
 }
 
 # ---------- files & server ----------
-sub_dir() { printf '%s/www/%s' "$TB_SUB_DIR" "$SUB_TOKEN"; }
+sub_dir() { printf '%s/www/%s' "$TB_SUB_DIR" "${1:-$SUB_TOKEN}"; }
+
+# sub_write_files DIR [owner|user] [NAME] -> the four static formats plus the profile name for the auto URL
+sub_write_files() {
+    local d=$1 kind=${2:-}
+    mkdir -p "$d"
+    if [[ $kind == owner ]]; then owner_links >"$d/links.txt"; else all_links >"$d/links.txt"; fi
+    b64_encode <"$d/links.txt" >"$d/sub"
+    clash_config "$kind" >"$d/clash.yaml"
+    singbox_client_config "$kind" >"$d/singbox.json"
+    urlencode "$(node_prefix)${3:+-$3}" >"$d/.name"
+    chmod 755 "$d"; chmod 644 "$d"/* "$d/.name"
+}
+
+# switch the credential variables to one user (call inside a subshell)
+user_env() { # NAME
+    local u; u=$(user_get "$1") || return 1
+    UUID=$(jq -r .uuid <<<"$u"); HY2_PASS=$(jq -r .pass <<<"$u")
+    TUIC_PASS=$HY2_PASS; ANYTLS_PASS=$HY2_PASS
+    SUB_TOKEN=$(jq -r .token <<<"$u")
+    # Shadowsocks-2022 keeps a single key and stays with the owner
+    PROTOCOLS=$(proto_list_enabled | tr ' ' '\n' | grep -vx ss | paste -sd, -)
+}
 
 sub_generate() {
-    local d; d=$(sub_dir)
-    rm -rf "$TB_SUB_DIR/www"
-    mkdir -p "$d"
-    printf '' >"$TB_SUB_DIR/www/index.html"
-    all_links >"$d/links.txt"
-    b64_encode <"$d/links.txt" >"$d/sub"
-    clash_config >"$d/clash.yaml"
-    singbox_client_config >"$d/singbox.json"
-    chmod 755 "$TB_SUB_DIR" "$TB_SUB_DIR/www" "$d"
-    chmod 644 "$d"/*
+    local www=$TB_SUB_DIR/www new=$TB_SUB_DIR/www.new n e
+    # build into a staging tree, then swap entries inside www: the web server keeps its
+    # working directory open, so www itself must never be replaced
+    rm -rf "$new"
+    mkdir -p "$new/cgi-bin" "$TB_SUB_DIR/info" "$www"
+    printf '' >"$new/index.html"
+    sub_write_files "$new/$SUB_TOKEN" owner
+    for n in $(users_names served); do
+        ( user_env "$n" && [[ -n $PROTOCOLS ]] && sub_write_files "$new/$SUB_TOKEN" user "$n" ) || warn "$(t user_sub_fail "$n")"
+    done
+    render_template "$TB_HOME/templates/sub/index.cgi" "ROOT=$www" "INFO=$TB_SUB_DIR/info" >"$new/cgi-bin/index.cgi"
+    chmod 755 "$TB_SUB_DIR" "$new" "$new/cgi-bin" "$new/cgi-bin/index.cgi"
+    for e in "$www"/* "$www"/.[!.]*; do
+        [[ -e $e ]] || continue
+        [[ -e $new/${e##*/} ]] || rm -rf "$e"
+    done
+    for e in "$new"/*; do
+        rm -rf "${www:?}/${e##*/}"; mv "$e" "$www/"
+    done
+    rm -rf "$new"
+    chmod 755 "$www"
+    sub_userinfo_write
     log INFO "subscription regenerated"
 }
 
-sub_base_url() {
+sub_base_url() { # [TOKEN]
     local scheme=http host
     if [[ -n ${DOMAIN:-} && ${CERT_READY:-0} == 1 ]]; then scheme=https; host=$DOMAIN
     else host=$(link_host); fi
-    printf '%s://%s:%s/%s' "$scheme" "$host" "$SUB_PORT" "$SUB_TOKEN"
+    printf '%s://%s:%s/%s' "$scheme" "$host" "$SUB_PORT" "${1:-$SUB_TOKEN}"
 }
 
 sub_backend() {
@@ -275,8 +345,7 @@ sub_server_setup() {
     [[ -n ${SUB_PORT:-} ]] || cfg_set SUB_PORT "$(random_port tcp)"
     be=$(sub_backend)
     if [[ $be == busybox ]] && busybox_httpd_ok; then
-        printf '.yaml:text/yaml; charset=utf-8\n.json:application/json; charset=utf-8\n.txt:text/plain; charset=utf-8\n' \
-            >"$TB_SUB_DIR/httpd.conf"
+        sub_httpd_conf >"$TB_SUB_DIR/httpd.conf"
         exec="$BUSYBOX_BIN httpd -f -p $SUB_PORT -h $TB_SUB_DIR/www -c $TB_SUB_DIR/httpd.conf"
         # Caddy is only needed for HTTPS; drop a binary left from an earlier setup
         [[ -z ${DOMAIN:-} ]] && rm -f "$TB_BIN/caddy"
@@ -303,6 +372,16 @@ sub_server_setup() {
     svc_restart "$SVC_SUB" || warn "$(t sub_server_fail)"
 }
 
+# busybox httpd config: MIME types plus an optional allow-list of client networks
+sub_httpd_conf() {
+    local c
+    if [[ -n ${SUB_ALLOW:-} ]]; then
+        for c in ${SUB_ALLOW//,/ }; do printf 'A:%s\n' "$c"; done
+        printf 'A:127.0.0.1\nD:*\n'
+    fi
+    printf '.yaml:text/yaml; charset=utf-8\n.json:application/json; charset=utf-8\n.txt:text/plain; charset=utf-8\n'
+}
+
 rotate_token() {
     cfg_set SUB_TOKEN "$(rand_hex 16)"
     sub_generate
@@ -326,6 +405,7 @@ show_nodes() { # [--qr]
     done
     base=$(sub_base_url)
     title "$(t sub_title)"
+    printf '  %s %s\n' "$(pad "$(t sub_auto)" 22)" "$base/"
     printf '  %s %s\n' "$(pad "$(t sub_universal)" 22)" "$base/sub"
     printf '  %-22s %s\n' "Clash Meta / mihomo" "$base/clash.yaml"
     printf '  %-22s %s\n' "sing-box" "$base/singbox.json"

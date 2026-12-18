@@ -4,13 +4,13 @@
 deps_install() {
     info "$(t deps_installing)"
     case $PKG_MGR in
-        apt)    pkg_try curl ca-certificates jq openssl tar iproute2 procps qrencode busybox ;;
+        apt)    pkg_try curl ca-certificates jq openssl tar iproute2 procps qrencode busybox nftables ;;
         dnf|yum)
             pkg_try curl ca-certificates jq openssl tar iproute procps-ng
-            pkg_try qrencode busybox ;;
-        apk)    pkg_try bash curl ca-certificates jq openssl tar iproute2 procps coreutils libqrencode-tools busybox-extras ;;
-        pacman) pkg_try curl ca-certificates jq openssl tar iproute2 procps-ng qrencode busybox ;;
-        zypper) pkg_try curl ca-certificates jq openssl tar iproute2 procps qrencode busybox ;;
+            pkg_try qrencode busybox nftables ;;
+        apk)    pkg_try bash curl ca-certificates jq openssl tar iproute2 procps coreutils libqrencode-tools busybox-extras nftables ;;
+        pacman) pkg_try curl ca-certificates jq openssl tar iproute2 procps-ng qrencode busybox nftables ;;
+        zypper) pkg_try curl ca-certificates jq openssl tar iproute2 procps qrencode busybox nftables ;;
         *) warn "$(t no_pkg_mgr)" ;;
     esac
     have curl || die "curl is required"
@@ -51,9 +51,9 @@ self_install() {
 # interactive protocol picker -> echoes comma list
 choose_protocols() {
     local def=${PROTOCOLS:-reality,hy2} ans
-    printf '  reality = %s\n  hy2     = %s\n  tuic    = %s\n  ss      = %s\n  ws      = %s\n' \
+    printf '  reality = %s\n  hy2     = %s\n  tuic    = %s\n  ss      = %s\n  anytls  = %s\n  ws      = %s\n' \
         "$(proto_label reality) (TCP)" "$(proto_label hy2) (UDP)" "$(proto_label tuic) (UDP)" \
-        "$(proto_label ss) (TCP/UDP)" "$(proto_label ws) - $(t needs_domain)" >&2
+        "$(proto_label ss) (TCP/UDP)" "$(proto_label anytls) (TCP)" "$(proto_label ws) - $(t needs_domain)" >&2
     ans=$(ask "$(t ask_protocols)" "$def")
     printf '%s' "${ans// /}"
 }
@@ -75,6 +75,8 @@ cmd_install() {
             --block-bt) cfg_set BLOCK_BT "${2:-1}"; shift ;;
             --block-private) cfg_set BLOCK_PRIVATE "${2:-1}"; shift ;;
             --log) cfg_set LOG_ENABLED 1 ;;
+            --hop) cfg_set HY2_HOP "$2"; shift ;;
+            --no-traffic) cfg_set TRAFFIC_ACCT off ;;
             --yes|-y) TB_YES=1 ;;
             --regen) regen_pending=1 ;;
             *) die "unknown option: $1" ;;
@@ -145,9 +147,11 @@ cmd_install() {
     cfg_set PROTOCOLS "$(IFS=,; printf '%s' "${list[*]}")"
     cfg_set INSTALLED_AT "$(date +%F)"
 
+    cfg_set TB_SCHEMA "$TB_SCHEMA_VERSION"
     apply_all
     sub_server_setup
     cron_add "17 4 * * * $TB_CMD _cert-reload >/dev/null 2>&1" 2>/dev/null || true
+    tick_install
     ok "$(t install_done)"
     show_nodes
     printf '\n%s\n' "$(t panel_hint)"
@@ -167,14 +171,19 @@ sb_rss_mb() {
     awk '/^VmRSS:/{printf "%.1f MB", $2/1024}' "/proc/$pid/status" 2>/dev/null || echo -
 }
 
+mem_summary() { # "used/total MB"
+    awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if (t) printf "%d / %d MB", (t - a) / 1024, t / 1024}' /proc/meminfo 2>/dev/null
+}
+
 cmd_status() {
-    local p port tr st
+    local p port tr st plain db in out n u
     title "$(t status_title)"
     printf '  %-16s %s\n' "TinyBox" "$TB_VERSION"
     printf '  %-16s %s\n' "sing-box" "$(sb_installed_version || echo -)"
-    printf '  %s %b\n' "$(pad "$(t svc_core)" 16)" "$(svc_state_str "$SVC_CORE")"
+    printf '  %s %b  %s\n' "$(pad "$(t svc_core)" 16)" "$(svc_state_str "$SVC_CORE")" "$(svc_active "$SVC_CORE" && svc_uptime "$SVC_CORE")"
     printf '  %s %b (%s)\n' "$(pad "$(t svc_sub)" 16)" "$(svc_state_str "$SVC_SUB")" "${SUB_BACKEND:--}"
-    printf '  %-16s %s\n' "RSS" "$(sb_rss_mb)"
+    printf '  %s %b\n' "$(pad "$(t tick_timer)" 16)" "$(tick_state_str)"
+    printf '  %-16s %s   (%s %s)\n' "RSS" "$(sb_rss_mb)" "$(t system)" "$(mem_summary)"
     printf '  %s %s\n' "$(pad "$(t mem_limit)" 16)" "$(mem_limits | xargs || true)"
     printf '  %-16s %s\n' "BBR" "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)"
     printf '  %-16s %s\n' "DNS" "${SERVER_DNS:-local}"
@@ -182,18 +191,41 @@ cmd_status() {
     printf '  %s %s\n' "$(pad "$(t host)" 16)" "$(link_host)"
     [[ -n ${NAT_RANGE:-} ]] && printf '  %-16s %s\n' "NAT" "$NAT_RANGE"
     [[ -n ${DOMAIN:-} ]] && printf '  %s %s (%s)\n' "$(pad "$(t domain)" 16)" "$DOMAIN" "$([[ ${CERT_READY:-0} == 1 ]] && echo HTTPS || echo pending)"
+    [[ -n ${HY2_HOP:-} ]] && printf '  %s %s -> %s\n' "$(pad "$(t hop)" 16)" "$HY2_HOP" "${HY2_PORT:-}"
+    [[ ${WARP_ENABLED:-0} == 1 ]] && printf '  %-16s %s\n' "WARP" "${WARP_SERVICES:-openai,claude,gemini}"
+    [[ -n ${TG_TOKEN:-} ]] && printf '  %-16s %s\n' "Telegram" "on"
+    printf '  %s %s\n' "$(pad "$(t traffic_acct)" 16)" "$(if acct_enabled; then echo on; elif [[ ${TRAFFIC_ACCT:-on} == off ]]; then echo off; else t acct_unavailable_short; fi)"
     echo
+    acct_enabled && stats_collect
+    db=$(stats_db)
+    printf '  %s %s %s %s %s\n' "$(pad "$(t node)" 22)" "$(pad "$(t protocols)" 24)" "$(pad "$(t port)" 6)" "$(pad "$(t state)" 22)" "$(t traffic_title)"
     for p in $(proto_list_enabled); do
-        port=$(proto_port "$p"); st=''
+        port=$(proto_port "$p"); st=''; plain=''
         for tr in $(proto_transports "$p"); do
-            if port_in_use "$port" "$tr"; then st+="${C_GREEN}${tr}:listen${C_RESET} "; else st+="${C_RED}${tr}:down${C_RESET} "; fi
+            if port_in_use "$port" "$tr"; then st+="${C_GREEN}${tr}:listen${C_RESET} "; plain+="$tr:listen "
+            else st+="${C_RED}${tr}:down${C_RESET} "; plain+="$tr:down "; fi
         done
-        printf '  %-22s %-24s %-6s %b\n' "$(proto_name "$p")" "$(proto_label "$p")" "$port" "$st"
+        (( ${#plain} < 22 )) && st+=$(printf '%*s' $(( 22 - ${#plain} )) '')
+        read -r in out <<<"$(jq -r --arg p "$p" '"\(.nodes[$p].in // 0) \(.nodes[$p].out // 0)"' <<<"$db")"
+        printf '  %-22s %-24s %-6s %b' "$(proto_name "$p")" "$(proto_label "$p")" "$port" "$st"
+        if acct_enabled; then printf '  %s' "$(hbytes $(( in + out )))"; fi
+        printf '\n'
     done
     if [[ -n ${SUB_PORT:-} ]]; then
         if port_in_use "$SUB_PORT" tcp; then st="${C_GREEN}tcp:listen${C_RESET}"; else st="${C_RED}tcp:down${C_RESET}"; fi
         printf '  %-22s %-24s %-6s %b\n' "subscription" "${SUB_BACKEND:-}" "$SUB_PORT" "$st"
     fi
+    if acct_enabled; then
+        echo
+        printf '  %s %s %s\n' "$(pad "$(t user_name)" 22)" "$(pad "$(t user_state)" 12)" "$(t user_used) ($(t since) $(jq -r .since <<<"$db"))"
+        printf '  %s %s %s\n' "$(pad default 22)" "$(pad "$(t user_owner)" 12)" "$(hbytes "$(stats_user_total default)")"
+        for n in $(users_names all); do
+            u=$(user_get "$n")
+            printf '  %s %s %s%s\n' "$(pad "$n" 22)" "$(user_status_str "$u" 12)" "$(hbytes "$(user_used "$n")")" \
+                "$(jq -r 'if .quota > 0 then " / \(.quota / 1073741824 * 100 | floor / 100) GB" else "" end' <<<"$u")"
+        done
+    fi
+    return 0
 }
 
 cmd_logs() {
@@ -237,8 +269,10 @@ cmd_speedtest() {
 # ---------- backup / restore ----------
 cmd_backup() {
     local out=${1:-/root/tinybox-backup-$(date +%Y%m%d-%H%M%S).tar.gz}
+    local extra=() f
+    for f in users.json stats.json merge.list; do [[ -f $TB_DIR/$f ]] && extra+=("./$f"); done
     tar -czf "$out" -C "$TB_DIR" --exclude=./bin --exclude=./script --exclude=./acme.sh --exclude=./www \
-        ./tinybox.conf ./cert ./config.json 2>/dev/null || tar -czf "$out" -C "$TB_DIR" ./tinybox.conf ./cert
+        ./tinybox.conf ./cert ./config.json ${extra[@]+"${extra[@]}"} 2>/dev/null || tar -czf "$out" -C "$TB_DIR" ./tinybox.conf ./cert
     chmod 600 "$out"
     ok "$(t backup_done "$out")"
 }
@@ -254,24 +288,130 @@ cmd_restore() {
     [[ -x $TB_SB ]] || sb_install
     apply_all
     sub_server_setup
+    tick_install
     ok "$(t restore_done)"
 }
 
+# ---------- snapshots ----------
+# A snapshot holds the scripts and every state file needed to return to a working setup.
+snap_dir() { printf '%s/snapshots' "$TB_DIR"; }
+
+snapshot_create() { # [LABEL] -> path
+    local label=${1:-manual} out f items=()
+    mkdir -p "$(snap_dir)"; chmod 700 "$(snap_dir)"
+    out="$(snap_dir)/$(date +%Y%m%d-%H%M%S)-$(sanitize_name "$label").tar.gz"
+    for f in script tinybox.conf users.json config.json nft.conf merge.list cert; do
+        [[ -e $TB_DIR/$f ]] && items+=("./$f")
+    done
+    tar -czf "$out" -C "$TB_DIR" "${items[@]}" 2>/dev/null || { rm -f "$out"; return 1; }
+    chmod 600 "$out"
+    # keep the newest 8
+    find "$(snap_dir)" -maxdepth 1 -name '*.tar.gz' | sort -r | tail -n +9 | xargs -r rm -f
+    log INFO "snapshot $out"
+    printf '%s' "$out"
+}
+
+snapshot_list() {
+    local i=0 f
+    title "$(t snap_title)"
+    while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        i=$((i + 1))
+        printf '  %2d) %s  (%s)\n' "$i" "$(basename "$f" .tar.gz)" "$(du -h "$f" | cut -f1)"
+    done < <(find "$(snap_dir)" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | sort -r)
+    [[ $i -gt 0 ]] || info "$(t snap_empty)"
+    return 0
+}
+
+snapshot_path() { # N|NAME -> file
+    local key=$1
+    if [[ $key =~ ^[0-9]+$ ]]; then
+        find "$(snap_dir)" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | sort -r | sed -n "${key}p"
+    elif [[ -f $(snap_dir)/$key.tar.gz ]]; then printf '%s' "$(snap_dir)/$key.tar.gz"
+    elif [[ -f $key ]]; then printf '%s' "$key"; fi
+}
+
+# restore files from a snapshot and bring the services back with them
+snapshot_restore() { # N|NAME
+    local f
+    f=$(snapshot_path "${1:-1}")
+    [[ -n $f && -f $f ]] || die "$(t snap_not_found "${1:-1}")"
+    rm -rf "$TB_DIR/script.rollback"
+    [[ -d $TB_DIR/script ]] && mv "$TB_DIR/script" "$TB_DIR/script.rollback"
+    if ! tar -xzf "$f" -C "$TB_DIR"; then
+        [[ -d $TB_DIR/script.rollback ]] && { rm -rf "$TB_DIR/script"; mv "$TB_DIR/script.rollback" "$TB_DIR/script"; }
+        die "$(t snap_bad)"
+    fi
+    [[ -d $TB_DIR/script ]] || mv "$TB_DIR/script.rollback" "$TB_DIR/script"
+    rm -rf "$TB_DIR/script.rollback"
+    chmod 600 "$TB_CONF"
+    [[ -f $TB_DIR/nft.conf ]] && have nft && { nft -f "$TB_DIR/nft.conf" 2>/dev/null || true; }
+    svc_restart "$SVC_CORE" || true
+    svc_restart "$SVC_SUB" || true
+    ok "$(t snap_restored "$(basename "$f" .tar.gz)")"
+}
+
+cmd_snapshot() {
+    case ${1:-list} in
+        list|ls) snapshot_list ;;
+        create|new) ok "$(t snap_created "$(basename "$(snapshot_create "${2:-manual}")" .tar.gz)")" ;;
+        restore) confirm "$(t confirm_snap_restore)" n || return 0; snapshot_restore "${2:-1}" ;;
+        *) die "usage: tinybox snapshot list | create [LABEL] | restore N" ;;
+    esac
+}
+
+menu_snapshot() {
+    local v
+    snapshot_list
+    printf '\n  1) %s\n  2) %s\n  0) %s\n' "$(t snap_create)" "$(t snap_restore)" "$(t back)"
+    case $(ask "$(t choose)" 0) in
+        1) cmd_snapshot create manual ;;
+        2) v=$(ask "$(t choose)" 1); ( cmd_snapshot restore "$v" ) || true ;;
+    esac
+    pause
+}
+
 # ---------- self update ----------
+# Downloads the scripts, snapshots the current state, installs, then lets the new version rebuild
+# the configuration. When the rebuild, the config check or the service start fails, everything
+# returns to the snapshot.
 cmd_self_update() {
     [[ $REPO_OWNER != "__""OWNER__" ]] || die "$(t repo_unset)"
-    local tmp url ref=${TB_REF:-main}
+    local tmp url ref=${TB_REF:-main} src f snap newver
     url="https://github.com/${REPO_OWNER}/${REPO_NAME}/archive/refs/heads/${ref}.tar.gz"
     tmp=$(mktemp -d)
     fetch "$url" "$tmp/src.tgz" || die "$(t download_fail) $url"
     tar -xzf "$tmp/src.tgz" -C "$tmp"
-    local src; src=$(find "$tmp" -maxdepth 1 -mindepth 1 -type d | head -n1)
+    src=$(find "$tmp" -maxdepth 1 -mindepth 1 -type d | head -n1)
     [[ -f $src/tinybox.sh ]] || die "unexpected archive layout"
-    bash -n "$src/tinybox.sh" || die "downloaded script has syntax errors"
+    for f in "$src/tinybox.sh" "$src"/lib/*.sh; do bash -n "$f" || die "downloaded script has syntax errors: ${f##*/}"; done
+    newver=$(bash "$src/tinybox.sh" version 2>/dev/null || echo '?')
+    info "TinyBox: $TB_VERSION -> $newver"
+    snap=$(snapshot_create "pre-update-$TB_VERSION") || die "$(t snap_fail)"
     TB_HOME=$src self_install
     rm -rf "$tmp"
-    ok "$(t script_updated "$("$TB_DIR/script/tinybox.sh" version 2>/dev/null)")"
-    "$TB_DIR/script/tinybox.sh" _regen || true
+    if "$TB_DIR/script/tinybox.sh" _regen && svc_active "$SVC_CORE"; then
+        ok "$(t script_updated "$newver")"
+    else
+        err "$(t update_failed_rollback)"
+        snapshot_restore "$snap"
+        # let the restored version rewrite its own service files
+        "$TB_DIR/script/tinybox.sh" _regen >/dev/null 2>&1 || true
+        return 1
+    fi
+}
+
+# one-time and repeatable migrations; called by _regen after an update
+migrate() {
+    local from=${TB_SCHEMA:-1}
+    if (( from < 2 )); then
+        # 1.0.x -> 1.1: owner user renamed in inbounds (credentials unchanged), new defaults
+        [[ -n ${TRAFFIC_ACCT:-} ]] || cfg_set TRAFFIC_ACCT on
+        log INFO "migrated config schema $from -> 2"
+    fi
+    have nft || pkg_try nftables
+    have nft && NFT_STATE=''
+    cfg_set TB_SCHEMA "$TB_SCHEMA_VERSION"
 }
 
 # ---------- uninstall ----------
@@ -280,9 +420,11 @@ cmd_uninstall() {
     [[ ${1:-} == --purge ]] && purge_log=1
     warn "$(t uninstall_warn)"
     confirm "$(t confirm_uninstall)" n || return 0
+    tick_remove
     svc_remove "$SVC_SUB"
     svc_remove "$SVC_CORE"
     rm -rf "/etc/systemd/system/${SVC_SUB}.service.d"
+    nft_remove
     fw_close_all
     if [[ ${OPTIMIZED:-0} == 1 || -f $SYSCTL_FILE || -f $(OPT_STATE) ]]; then opt_revert; fi
     if [[ ${SSH_HARDENED:-0} == 1 ]] && confirm "$(t ask_ssh_revert)" y; then ssh_revert; fi

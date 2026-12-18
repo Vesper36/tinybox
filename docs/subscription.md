@@ -6,12 +6,47 @@
 
 | 文件 | 内容 |
 | --- | --- |
+| `/<token>/` | 自动识别客户端：按 User-Agent 返回对应格式（1.1 新增，推荐） |
 | `/<token>/sub` | 所有分享链接的 Base64（通用订阅） |
 | `/<token>/clash.yaml` | Clash Meta / mihomo 完整配置 |
 | `/<token>/singbox.json` | sing-box 客户端完整配置（1.12+ 格式） |
 | `/<token>/links.txt` | 明文分享链接 |
 
-根路径返回空页面，错误路径返回 404，不提供目录列表。
+根路径返回空页面，错误路径返回 404，不提供目录列表。原有的四个固定文件地址保持不变。
+
+## 自动识别客户端
+
+`http(s)://HOST:PORT/<token>/`（注意结尾的 `/`）按请求的 User-Agent 返回：
+
+| User-Agent 包含 | 返回 |
+| --- | --- |
+| `clash`、`mihomo`、`stash`、`flclash`、`nyanpasu`（含 Clash Verge Rev） | `clash.yaml` |
+| `sing-box`、`singbox`，或以 `SFA/` `SFI/` `SFM/` `SFT/` 开头 | `singbox.json` |
+| 其他（v2rayN、v2rayNG、Shadowrocket、NekoBox 等） | Base64 通用订阅 |
+
+可用 `?format=clash|singbox|base64|links` 强制指定格式。响应带 `Content-Disposition`（客户端里的订阅名为节点前缀）、`Profile-Update-Interval: 12`，以及用户设置了配额或到期日时的 `Subscription-Userinfo`。
+
+busybox 模式由一个几十行的 sh CGI 脚本实现（每次请求运行一次，不常驻）；Caddy 模式（配置域名后）用请求头匹配实现，不输出 `Subscription-Userinfo`。
+
+## 多用户
+
+每个用户有自己的 token 和同样的一组地址，内容只包含该用户的凭据（不含 Shadowsocks-2022）。见 [users.md](users.md)。
+
+## 聚合多台服务器
+
+把其他服务器的节点合并进本机的管理员订阅，客户端只需导入一个地址：
+
+```bash
+tinybox merge add http://203.0.113.20:41234/<token>/clash.yaml --prefix JP   # 任意一种订阅地址都可以
+tinybox merge list
+tinybox merge refresh
+tinybox merge remove 1
+```
+
+- 对方需要提供与 TinyBox 相同的文件组（`links.txt` 或 `sub`，以及 `clash.yaml`、`singbox.json`），TinyBox 1.0 及以上均可。
+- 链接、mihomo 节点与分组、sing-box 出站与分组全部合并；`--prefix` 给对方节点名加前缀，名称冲突时会拒绝添加并提示使用前缀。
+- 定时任务每小时刷新一次；对方暂时不可达时保留上次获取的内容。
+- 仅合并到管理员订阅，不进入其他用户的订阅。
 
 ## 服务端程序
 
@@ -50,7 +85,8 @@
 ## 维护
 
 ```bash
-tinybox rotate-token   # 更换订阅路径，旧地址立即失效
+tinybox rotate-token   # 更换管理员订阅路径，旧地址立即失效（用户：tinybox user rotate NAME）
+tinybox sub-allow 203.0.113.0/24   # 只允许指定网段获取订阅（busybox 模式）
 tinybox rename hy2 HK-Fast   # 重命名节点，订阅自动更新
 tinybox host my.ddns.example # 链接中改用 DDNS 地址（auto 恢复为公网 IP）
 ```

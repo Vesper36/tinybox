@@ -1,9 +1,9 @@
 # shellcheck shell=bash
 # TinyBox - protocol registry, secrets, ports and server config generation.
 
-ALL_PROTOCOLS="reality hy2 tuic ss ws"
+ALL_PROTOCOLS="reality hy2 tuic ss ws anytls"
 SS_METHOD_DEFAULT=2022-blake3-aes-128-gcm
-REALITY_SNI_CANDIDATES="www.microsoft.com learn.microsoft.com www.apple.com addons.mozilla.org www.nvidia.com www.amd.com"
+REALITY_SNI_CANDIDATES="www.microsoft.com learn.microsoft.com www.apple.com addons.mozilla.org www.nvidia.com www.amd.com www.cloudflare.com www.tesla.com dl.google.com www.lovelive-anime.jp www.yahoo.co.jp swdist.apple.com"
 CDN_TLS_PORTS="2053 2083 2087 2096 8443"
 
 proto_valid() { [[ " $ALL_PROTOCOLS " == *" $1 "* ]]; }
@@ -15,23 +15,24 @@ proto_alias() { # normalise user input
         tuic|tuic5|tuicv5) echo tuic ;;
         ss|ss2022|shadowsocks|shadowsocks2022|ss-2022) echo ss ;;
         ws|vless-ws|cdn|ws-tls) echo ws ;;
+        anytls|any-tls) echo anytls ;;
         *) echo "$1" ;;
     esac
 }
 
 proto_var() { # PROTO -> variable prefix
-    case $1 in reality) echo REALITY ;; hy2) echo HY2 ;; tuic) echo TUIC ;; ss) echo SS ;; ws) echo WS ;; esac
+    case $1 in reality) echo REALITY ;; hy2) echo HY2 ;; tuic) echo TUIC ;; ss) echo SS ;; ws) echo WS ;; anytls) echo ANYTLS ;; esac
 }
 
 proto_label() {
     case $1 in
         reality) echo "VLESS-Reality-Vision" ;; hy2) echo "Hysteria2" ;; tuic) echo "TUIC v5" ;;
-        ss) echo "Shadowsocks-2022" ;; ws) echo "VLESS-WS-TLS (CDN)" ;;
+        ss) echo "Shadowsocks-2022" ;; ws) echo "VLESS-WS-TLS (CDN)" ;; anytls) echo "AnyTLS" ;;
     esac
 }
 
 proto_suffix() {
-    case $1 in reality) echo Reality ;; hy2) echo Hy2 ;; tuic) echo TUIC ;; ss) echo SS2022 ;; ws) echo CDN ;; esac
+    case $1 in reality) echo Reality ;; hy2) echo Hy2 ;; tuic) echo TUIC ;; ss) echo SS2022 ;; ws) echo CDN ;; anytls) echo AnyTLS ;; esac
 }
 
 proto_transport() { case $1 in hy2|tuic) echo udp ;; *) echo tcp ;; esac; }
@@ -67,6 +68,8 @@ port_usable() { # PORT PROTO -> free on the system for every transport the proto
     local port=$1 proto=$2 tr
     for tr in $(proto_transports "$proto"); do
         port_conflict "$port" "$tr" "$proto" && return 1
+        # UDP ports inside the Hysteria2 hopping range are redirected to Hysteria2
+        if [[ $tr == udp && -n ${HY2_HOP:-} ]] && (( port >= ${HY2_HOP%-*} && port <= ${HY2_HOP#*-} )); then return 1; fi
         # a port our own running service holds is fine to keep
         if port_in_use "$port" "$tr" && [[ $(proto_port "$proto") != "$port" ]]; then return 1; fi
     done
@@ -98,15 +101,30 @@ pick_port() { # PROTO
 }
 
 # ---------- secrets ----------
+# sni_probe DOMAIN -> "ms" when the site speaks TLS 1.3 + HTTP/2 from here, fails otherwise
+sni_probe() {
+    local d=$1 out ver tcon tls
+    out=$(curl -so /dev/null --tlsv1.3 --http2 -m 6 -w '%{http_version} %{time_connect} %{time_appconnect}' "https://$d/" 2>/dev/null) || true
+    read -r ver tcon tls <<<"$out"
+    [[ ${ver:-} == 2 ]] || return 1
+    awk -v a="${tls:-0}" -v b="${tcon:-0}" 'BEGIN{printf "%d", (a > 0 ? a : b) * 1000}'
+}
+
+# sni_rank [DOMAIN...] -> "ms domain" lines, best first (only usable sites)
+sni_rank() {
+    local d ms list=("$@")
+    [[ ${#list[@]} -gt 0 ]] || read -r -a list <<<"$REALITY_SNI_CANDIDATES"
+    for d in "${list[@]}"; do
+        ms=$(sni_probe "$d") && printf '%s %s\n' "$ms" "$d"
+    done | sort -n
+}
+
 reality_pick_sni() {
-    local d
+    local best cands=()
     have curl || { echo www.microsoft.com; return; }
-    for d in $REALITY_SNI_CANDIDATES; do
-        if [[ $(curl -so /dev/null --tlsv1.3 --http2 -m 5 -w '%{http_version}' "https://$d/" 2>/dev/null) == 2 ]]; then
-            echo "$d"; return 0
-        fi
-    done
-    echo www.microsoft.com
+    read -r -a cands <<<"$REALITY_SNI_CANDIDATES"
+    best=$(sni_rank "${cands[@]}" | head -n1 | awk '{print $2}')
+    echo "${best:-www.microsoft.com}"
 }
 
 ensure_self_cert() {
@@ -162,6 +180,8 @@ proto_init() { # PROTO [PORT]
             [[ -n ${HY2_OBFS:-} ]] || cfg_set HY2_OBFS "$(rand_pass 12)" ;;
         tuic)
             [[ -n ${TUIC_PASS:-} ]] || cfg_set TUIC_PASS "$(rand_pass 18)" ;;
+        anytls)
+            [[ -n ${ANYTLS_PASS:-} ]] || cfg_set ANYTLS_PASS "$(rand_pass 18)" ;;
         ss)
             [[ -n ${SS_METHOD:-} ]] || cfg_set SS_METHOD "$SS_METHOD_DEFAULT"
             if [[ -z ${SS_PASS:-} ]]; then
@@ -255,21 +275,33 @@ dns_json() {
     esac
 }
 
+# users_for PROTO -> JSON array of {name, uuid, password} for the owner and every enabled user
+users_for() {
+    local p=$1 owner_pass=''
+    case $p in hy2) owner_pass=$HY2_PASS ;; tuic) owner_pass=$TUIC_PASS ;; anytls) owner_pass=${ANYTLS_PASS:-} ;; esac
+    jq -c --arg uuid "${UUID:-}" --arg pw "$owner_pass" \
+        '[{name: "default", uuid: $uuid, password: $pw}] + [.users[]? | select(.enabled) | {name, uuid, password: .pass}]' \
+        <<<"$(users_db)"
+}
+
 build_inbound() { # PROTO
-    local p=$1 listen cert key
+    local p=$1 listen cert key users
     listen=$(listen_addr)
     read -r cert key <<<"$(cert_paths)"
+    users=$(users_for "$p")
     local tpl="$TB_HOME/templates/singbox/$p.jq"
     case $p in
-        reality) jq -nc --arg listen "$listen" --arg port "$REALITY_PORT" --arg uuid "$UUID" --arg sni "$REALITY_SNI" \
+        reality) jq -nc --arg listen "$listen" --arg port "$REALITY_PORT" --argjson users "$users" --arg sni "$REALITY_SNI" \
                     --arg private_key "$REALITY_PRIVKEY" --arg short_id "$REALITY_SID" -f "$tpl" ;;
-        hy2)     jq -nc --arg listen "$listen" --arg port "$HY2_PORT" --arg password "$HY2_PASS" --arg obfs "$HY2_OBFS" \
+        hy2)     jq -nc --arg listen "$listen" --arg port "$HY2_PORT" --argjson users "$users" --arg obfs "$HY2_OBFS" \
                     --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
-        tuic)    jq -nc --arg listen "$listen" --arg port "$TUIC_PORT" --arg uuid "$UUID" --arg password "$TUIC_PASS" \
+        tuic)    jq -nc --arg listen "$listen" --arg port "$TUIC_PORT" --argjson users "$users" \
                     --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
         ss)      jq -nc --arg listen "$listen" --arg port "$SS_PORT" --arg method "$SS_METHOD" --arg password "$SS_PASS" -f "$tpl" ;;
-        ws)      jq -nc --arg listen "$listen" --arg port "$WS_PORT" --arg uuid "$UUID" --arg path "$WS_PATH" \
+        ws)      jq -nc --arg listen "$listen" --arg port "$WS_PORT" --argjson users "$users" --arg path "$WS_PATH" \
                     --arg domain "$DOMAIN" --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
+        anytls)  jq -nc --arg listen "$listen" --arg port "$ANYTLS_PORT" --argjson users "$users" \
+                    --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
     esac
 }
 
@@ -283,9 +315,21 @@ config_build() {
     rules=$(jq -nc --argjson tags "$tags" '[{inbound:$tags, action:"sniff"}]')
     if [[ ${BLOCK_BT:-1} == 1 ]]; then rules=$(jq -c '. + [{protocol:"bittorrent", action:"reject"}]' <<<"$rules"); fi
     if [[ ${BLOCK_PRIVATE:-1} == 1 ]]; then rules=$(jq -c '. + [{ip_is_private:true, action:"reject"}]' <<<"$rules"); fi
+    local outbounds='[]' endpoints='[]'
+    # optional WARP endpoint for selected services
+    if [[ ${WARP_ENABLED:-0} == 1 ]] && warp_ready; then
+        endpoints=$(jq -c --argjson e "$(warp_endpoint_json)" '. + [$e]' <<<"$endpoints")
+        rules=$(jq -c --argjson r "$(warp_rules_json)" '. + $r' <<<"$rules")
+    fi
+    # per-user accounting: each user leaves through its own marked direct outbound
+    if acct_enabled; then
+        outbounds=$(acct_outbounds_json)
+        rules=$(jq -c --argjson r "$(acct_rules_json)" '. + $r' <<<"$rules")
+    fi
     if [[ ${LOG_ENABLED:-0} == 1 ]]; then logj='{"level":"warn","timestamp":true}'; else logj='{"disabled":true}'; fi
     tmp=$(mktemp)
     jq -n --argjson log "$logj" --argjson dns "$(dns_json)" --argjson inbounds "$inbounds" --argjson rules "$rules" \
+        --argjson outbounds "$outbounds" --argjson endpoints "$endpoints" \
         --arg strategy "${DNS_STRATEGY:-prefer_ipv4}" -f "$TB_HOME/templates/singbox/server.jq" >"$tmp" \
         || die "failed to render config"
     if [[ -f $TB_SB_CONF ]]; then cp -f "$TB_SB_CONF" "$TB_SB_CONF.prev"; fi
@@ -299,6 +343,7 @@ config_build() {
 # rebuild everything derived from state and restart
 apply_all() {
     config_build
+    nft_apply
     sb_write_service
     fw_sync
     sub_generate
@@ -307,7 +352,7 @@ apply_all() {
 
 regen_keys() {
     local k
-    for k in UUID REALITY_PRIVKEY REALITY_PUBKEY REALITY_SID HY2_PASS HY2_OBFS TUIC_PASS SS_PASS WS_PATH SELF_SNI_DONE; do
+    for k in UUID REALITY_PRIVKEY REALITY_PUBKEY REALITY_SID HY2_PASS HY2_OBFS TUIC_PASS SS_PASS WS_PATH ANYTLS_PASS SELF_SNI_DONE; do
         cfg_unset "$k"
     done
     rm -f "$TB_CERT_DIR/self.crt" "$TB_CERT_DIR/self.key"

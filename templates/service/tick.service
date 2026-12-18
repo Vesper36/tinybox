@@ -1,0 +1,9 @@
+[Unit]
+Description=TinyBox periodic tasks (traffic, quotas, health checks, notifications)
+Documentation=https://github.com/Vesper36/tinybox
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{CMD}} _tick
+Nice=10

@@ -7,6 +7,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory={{WORKDIR}}
+{{?PRE}}
 ExecStart={{EXEC}}
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

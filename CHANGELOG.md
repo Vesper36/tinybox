@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-19
+
+### Added
+- Multiple users (`tinybox user`): per-user UUID / password and subscription token, traffic quota,
+  expiry date, monthly reset day; automatic disable on quota or expiry and automatic re-enable when the
+  block no longer applies. The owner keeps the credentials created at install.
+- Traffic accounting without a daemon: per-user routing marks counted by a private nftables table
+  (`inet tinybox`), plus per-node port counters; `tinybox traffic` and a richer `tinybox status`
+  (uptime, memory, per-node and per-user usage).
+- Periodic job (`tinybox-tick` systemd timer, cron under OpenRC, every 5 minutes): usage collection,
+  quota / expiry enforcement, health check with automatic restart, certificate expiry warning,
+  merged-subscription refresh.
+- Telegram notifications (`tinybox notify`) for service down, certificate expiry, quota, expiry and a daily report.
+- Auto-format subscription URL `…/<token>/`: picks Clash / sing-box / base64 from the User-Agent
+  (busybox CGI or Caddy matchers), with `Subscription-Userinfo` for users with a quota or expiry.
+- Subscription allow-list (`tinybox sub-allow`) for the busybox server.
+- Aggregated subscription (`tinybox merge`): add the nodes of other TinyBox servers to this server's owner subscription.
+- Reality target picker (`tinybox sni`): measures TLS 1.3 + HTTP/2 candidates from the server and picks the fastest;
+  installation now picks the fastest candidate as well.
+- Service availability check (`tinybox unlock [--warp]`): ChatGPT, Claude, Gemini, Netflix, Disney+, YouTube, TikTok.
+- Optional Cloudflare WARP routing for selected services (`tinybox warp`) through sing-box's WireGuard endpoint.
+- Hysteria2 port hopping (`tinybox hop`, `install --hop`) with nftables redirect, persisted across reboots,
+  exported to links (`mport`), mihomo (`ports`) and sing-box (`server_ports`).
+- AnyTLS protocol (`tinybox add anytls`).
+- Configuration snapshots (`tinybox snapshot`); `tinybox update` snapshots first and rolls back when the new
+  version fails to rebuild the configuration or the service does not start.
+- Panel entries 16 (users), 17 (traffic / health / notifications), 18 (tools).
+- docs: users, monitoring, routing, comparison.
+
+### Changed
+- `tinybox update-core` also rolls back when the new sing-box fails to start.
+- Backups include users, usage and merged servers.
+
+### Fixed
+- Regenerating the subscription (rename, rotate, user changes) no longer leaves the busybox server serving a
+  deleted directory (404 until the next restart).
+
+### Upgrade notes
+- `tinybox update` from 1.0.x keeps UUIDs, passwords, keys, ports and subscription URLs unchanged.
+
 ## [1.0.0] - 2026-12-19
 
 ### Added
@@ -23,4 +63,5 @@ All notable changes to this project are documented here. The format follows
 - Firewall integration for ufw, firewalld and iptables; backup / restore; clean uninstall.
 - Offline render test (`tests/render_test.sh`) and ShellCheck CI.
 
+[1.1.0]: https://github.com/Vesper36/tinybox/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Vesper36/tinybox/releases/tag/v1.0.0

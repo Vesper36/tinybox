@@ -13,7 +13,7 @@ export TB_DIR=$WORK/etc TB_LOG=$WORK/tinybox.log NO_COLOR=1
 TB_CONF=$TB_DIR/tinybox.conf TB_BIN=$TB_DIR/bin TB_SB=$TB_BIN/sing-box TB_SB_CONF=$TB_DIR/config.json
 TB_CERT_DIR=$TB_DIR/cert TB_SUB_DIR=$TB_DIR/sub TB_BACKUP_DIR=$TB_DIR/backup TB_HOME=$ROOT TB_VERSION=test
 TB_CMD=/bin/true TB_YES=1
-for f in utils i18n env firewall optimize singbox protocols subscription domain maintain; do
+for f in utils i18n env firewall optimize singbox protocols subscription users traffic watch unlock merge domain maintain; do
     # shellcheck disable=SC1090
     . "$ROOT/lib/$f.sh"
 done
@@ -27,6 +27,9 @@ check() { if "$@"; then pass=$((pass + 1)); else echo "FAIL: $*"; fail=$((fail +
 # --- synthetic state ---
 HAS_IPV6=1; MEM_MB=512; INIT_SYS=systemd
 port_in_use() { return 1; }          # pretend every port is free
+# no services in the test sandbox
+svc_restart() { :; }; svc_active() { return 0; }; core_restart() { :; }; nft_apply() { :; }
+fails() { ! ( "$@" ) >/dev/null 2>&1; }
 cfg_set PUBLIC_V4 203.0.113.10
 cfg_set NODE_PREFIX "Test-Node"
 cfg_set SERVER_DNS 1.1.1.1
@@ -117,6 +120,193 @@ check [ "$TUIC_PORT" -ge 20000 ] && check [ "$TUIC_PORT" -le 20005 ]
 check [ "$SS_PORT" -ge 20000 ] && check [ "$SS_PORT" -le 20005 ]
 check [ "$(random_port tcp)" -ge 20000 ]
 cfg_unset NAT_RANGE
+
+# ---------------------------------------------------------------- 1.1 features
+# AnyTLS inbound, client outputs
+proto_add anytls
+config_build
+check jq -e '[.inbounds[] | select(.type == "anytls")] | length == 1' "$TB_SB_CONF" >/dev/null
+sub_generate; d=$(sub_dir)
+check grep -q '^anytls://.*insecure=1' "$d/links.txt"
+check jq -e '[.outbounds[] | select(.type == "anytls") | .tls.certificate | length > 0] | all' "$d/singbox.json" >/dev/null
+check grep -q 'type: anytls' "$d/clash.yaml"
+
+# owner keeps the credentials created at install (migration safety): same UUID / passwords in inbounds
+# shellcheck disable=SC2016
+check jq -e --arg u "$UUID" '.inbounds[] | select(.tag == "vless-reality") | .users[0].uuid == $u' "$TB_SB_CONF" >/dev/null
+# shellcheck disable=SC2016
+check jq -e --arg p "$HY2_PASS" '.inbounds[] | select(.tag == "hy2") | .users[0].password == $p' "$TB_SB_CONF" >/dev/null
+owner_links_before=$(all_links)
+
+# users: add, credentials in every multi-user inbound, own subscription without SS-2022
+TB_YES=1
+user_add alice --quota 1 --expire 2099-12-31 >/dev/null
+user_add bob --expire 30d --reset-day 1 >/dev/null
+check [ "$(users_count)" = 2 ]
+check jq -e '[.inbounds[] | select(.tag == "vless-reality") | .users[].name] == ["default", "alice", "bob"]' "$TB_SB_CONF" >/dev/null
+check jq -e '[.inbounds[] | select(.tag == "hy2" or .tag == "tuic" or .tag == "anytls") | .users | length == 3] | all' "$TB_SB_CONF" >/dev/null
+check jq -e '.inbounds[] | select(.tag == "ss") | has("users") | not' "$TB_SB_CONF" >/dev/null
+atok=$(user_get alice | jq -r .token)
+check [ -s "$(sub_dir "$atok")/clash.yaml" ]
+check [ "$(grep -c '^ss://' "$(sub_dir "$atok")/links.txt")" = 0 ]
+check grep -q "$(user_get alice | jq -r .uuid)" "$(sub_dir "$atok")/links.txt"
+check [ "$(all_links)" = "$owner_links_before" ]
+check [ "$(user_get bob | jq -r .expire)" = "$(date -d "@$(( $(date +%s) + 30 * 86400 ))" +%F)" ]
+check jq -e . "$(sub_dir "$atok")/singbox.json" >/dev/null
+if [[ -x $TB_SB ]]; then check "$TB_SB" check -c "$TB_SB_CONF"; check "$TB_SB" check -c "$(sub_dir "$atok")/singbox.json"; fi
+if python3 -c 'import yaml' 2>/dev/null; then
+    check python3 -c 'import sys,yaml; c=yaml.safe_load(open(sys.argv[1])); assert len(c["proxies"])==4' "$(sub_dir "$atok")/clash.yaml"
+fi
+check fails user_add "bad name"
+check fails user_valid_name default
+
+# accounting (pretend nftables is usable): marked outbounds, auth_user rules, nft ruleset
+nft_usable() { return 0; }
+config_build
+check jq -e '[.outbounds[] | select(.tag | startswith("u-")) | .routing_mark] | length == 3' "$TB_SB_CONF" >/dev/null
+check jq -e '[.route.rules[] | select(.auth_user == ["alice"]) | .outbound] == ["u-2"]' "$TB_SB_CONF" >/dev/null
+check jq -e '[.route.rules[] | select(.inbound == ["ss"]) | .outbound] == ["u-1"]' "$TB_SB_CONF" >/dev/null
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$TB_SB_CONF"
+nft_render >"$WORK/nft.conf"
+check grep -q 'counter name "u2_up"' "$WORK/nft.conf"
+check grep -q 'ct mark 0x7b5a0003 counter name "u3_down"' "$WORK/nft.conf"
+check grep -q "udp dport $HY2_PORT counter name \"n_hy2_in\"" "$WORK/nft.conf"
+check grep -q "^\[ -f .*nft.conf \]" <(nft_boot_cmd; echo)
+
+# stats collection from a synthetic nft JSON reply
+nft_table_exists() { return 0; }
+# shellcheck disable=SC2329,SC2317
+nft() { printf '%s' '{"nftables":[{"metainfo":{}},{"counter":{"name":"u1_up","bytes":100}},{"counter":{"name":"u2_down","bytes":2147483648}},{"counter":{"name":"n_hy2_in","bytes":5}},{"counter":{"name":"u9_up","bytes":7}}]}'; }
+stats_collect
+check [ "$(stats_user_total default)" = 100 ]
+check [ "$(user_used alice)" = 2147483648 ]
+check jq -e '.nodes.hy2.in == 5' "$(stats_file)" >/dev/null
+unset -f nft
+
+# quota and expiry enforcement, userinfo header, re-enable on raised quota
+users_enforce || true
+check [ "$(user_get alice | jq -r '.enabled, .reason' | xargs)" = "false quota" ]
+check jq -e '[.inbounds[] | select(.tag == "vless-reality") | .users[].name] | index("alice") | not' <(config_build; cat "$TB_SB_CONF") >/dev/null
+users_save "$(jq '(.users[] | select(.name == "bob") | .expire) = "2000-01-01"' <<<"$(users_db)")"
+users_enforce || true
+check [ "$(user_get bob | jq -r .reason)" = expire ]
+user_set alice --quota 5 >/dev/null
+check [ "$(user_get alice | jq -r .enabled)" = true ]
+sub_userinfo_write
+check grep -q '^upload=0; download=2147483648; total=5368709120; expire=' "$TB_SUB_DIR/info/$atok"
+
+# auto-format CGI: user agent detection, query override, unknown tokens
+cgi() { REQUEST_URI=$1 QUERY_STRING=${3:-} HTTP_USER_AGENT=$2 sh "$TB_SUB_DIR/www/cgi-bin/index.cgi"; }
+check grep -q '^proxies:' <(cgi "/$SUB_TOKEN/" 'clash-verge/v2.0')
+check grep -q '"outbounds"' <(cgi "/$SUB_TOKEN/" 'SFA/1.12.0')
+check grep -q '^Subscription-Userinfo: upload=0' <(cgi "/$atok/" 'Shadowrocket/2000' | tr -d '\r')
+check grep -q '^vless://' <(cgi "/$SUB_TOKEN/" 'curl/8' | tail -n1 | base64 -d)
+check grep -q '^proxies:' <(cgi "/$SUB_TOKEN/" 'curl/8' 'format=clash')
+check grep -q '404' <(cgi "/0123456789abcdef0123456789abcdef/" 'clash')
+check grep -q '404' <(cgi "/cgi-bin/index.cgi" 'clash')
+
+# Hysteria2 port hopping in every output and in the nft ruleset
+cfg_set HY2_HOP 30000-30999
+sub_generate; d=$(sub_dir)
+check grep -q 'hysteria2://.*&mport=30000-30999' "$d/links.txt"
+check grep -q 'ports: 30000-30999' "$d/clash.yaml"
+check jq -e '[.outbounds[] | select(.type == "hysteria2") | .server_ports == ["30000:30999"]] | all' "$d/singbox.json" >/dev/null
+nft_render >"$WORK/nft.conf"
+check grep -q "udp dport 30000-30999 .*redirect to :$HY2_PORT" "$WORK/nft.conf"
+check fails port_usable 30500 tuic
+check port_usable 30500 anytls
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$d/singbox.json"
+cfg_unset HY2_HOP
+
+# WARP routing: endpoint plus domain rules for the chosen services
+cfg_set WARP_ENABLED 1; cfg_set WARP_SERVICES openai,netflix
+cfg_set WARP_PRIVKEY "$(rand_b64 32)"; cfg_set WARP_PEER_PUB "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+cfg_set WARP_V4 172.16.0.2; cfg_set WARP_V6 2606:4700:110:8a36::1; cfg_set WARP_RESERVED 1,2,3
+config_build
+check jq -e '.endpoints[0].type == "wireguard" and .endpoints[0].peers[0].reserved == [1,2,3]' "$TB_SB_CONF" >/dev/null
+check jq -e '[.route.rules[] | select(.outbound == "warp") | .domain_suffix | index("chatgpt.com") and index("netflix.com")] | all' "$TB_SB_CONF" >/dev/null
+check jq -e '(.route.rules | map(.outbound) | index("warp")) < (.route.rules | map(.outbound) | index("u-1"))' "$TB_SB_CONF" >/dev/null
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$TB_SB_CONF"
+cfg_set WARP_ENABLED 0
+
+# merged subscription from another server (served locally)
+REMOTE=$WORK/remote; mkdir -p "$REMOTE/tok"
+sed 's/Test-Node/Far/g' "$(sub_dir)/links.txt" >"$REMOTE/tok/links.txt"
+jq '(.outbounds[] | select(.tag | startswith("Test-Node")) | .tag) |= sub("Test-Node"; "Far")' "$(sub_dir)/singbox.json" >"$REMOTE/tok/singbox.json"
+sed 's/Test-Node/Far/g' "$(sub_dir)/clash.yaml" >"$REMOTE/tok/clash.yaml"
+mport=$((40000 + RANDOM % 9999))
+( cd "$REMOTE" && exec python3 -m http.server "$mport" --bind 127.0.0.1 >/dev/null 2>&1 ) &
+srv=$!
+sleep 1
+merge_add "http://127.0.0.1:$mport/tok/clash.yaml" --prefix US >/dev/null
+d=$(sub_dir)
+nlocal=$(proto_list_enabled | wc -w)
+check [ "$(grep -c '://' "$d/links.txt")" -eq $(( nlocal * 2 )) ]
+check grep -q '#US-Far-Reality' "$d/links.txt"
+check jq -e '[.outbounds[] | select(.tag | startswith("US-Far-"))] | length > 0' "$d/singbox.json" >/dev/null
+check jq -e '.outbounds[0].outbounds | index("US-Far-Hy2")' "$d/singbox.json" >/dev/null
+check grep -q '"US-Far-Reality"' "$d/clash.yaml"
+if python3 -c 'import yaml' 2>/dev/null; then
+    check python3 -c 'import sys,yaml; c=yaml.safe_load(open(sys.argv[1])); n=[p["name"] for p in c["proxies"]]; assert len(n)==len(set(n)) and "US-Far-Hy2" in c["proxy-groups"][0]["proxies"]' "$d/clash.yaml"
+fi
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$d/singbox.json"
+check fails merge_add "http://127.0.0.1:$mport/tok/sub"
+check [ "$(grep -c '://' "$(sub_dir "$atok")/links.txt")" -eq $(( nlocal - 1 )) ]
+merge_remove 1 >/dev/null
+check [ "$(grep -c '://' "$(sub_dir)/links.txt")" -eq "$nlocal" ]
+
+# Telegram notification against a local mock API that records the request
+kill "$srv" 2>/dev/null || true
+tport=$((mport + 1))
+python3 - "$tport" "$WORK/tg.req" <<'PY' &
+import sys, http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        open(sys.argv[2], "w").write(self.path + "?" + self.rfile.read(n).decode())
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"ok":true}')
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).handle_request()
+PY
+srv=$!
+sleep 1
+TB_TG_API="http://127.0.0.1:$tport"
+cfg_set TG_TOKEN "123:abc"; cfg_set TG_CHAT 42
+notify_event quota "quota test"
+wait "$srv" 2>/dev/null || true
+check grep -q '^/bot123:abc/sendMessage?chat_id=42&text=%5BTinyBox+Test-Node%5D+quota+test' "$WORK/tg.req"
+cfg_set TG_EVENTS down
+check notify_event quota "not sent"
+check grep -q 'default' <(report_text)
+cfg_unset TG_TOKEN
+
+# snapshots: create, list, restore brings back an earlier users.json
+mkdir -p "$TB_DIR/script"; echo v1 >"$TB_DIR/script/marker"
+snap=$(snapshot_create test)
+check [ -s "$snap" ]
+user_del bob >/dev/null
+echo v2 >"$TB_DIR/script/marker"
+snapshot_restore 1 >/dev/null
+check [ "$(cat "$TB_DIR/script/marker")" = v1 ]
+check user_exists bob
+
+# the web root keeps its inode across regenerations (the server holds it open)
+ino=$(stat -c %i "$TB_SUB_DIR/www"); sub_generate
+check [ "$(stat -c %i "$TB_SUB_DIR/www")" = "$ino" ]
+check [ ! -e "$TB_SUB_DIR/www.new" ]
+
+# Caddy: user-agent routing block present
+caddy_write_config
+check grep -q 'rewrite @tbclash {path}clash.yaml' "$TB_DIR/Caddyfile"
+check grep -q 'auto_https disable_redirects' "$TB_DIR/Caddyfile"
+
+# systemd unit carries the nft restore hook only when needed
+render_template "$ROOT/templates/service/systemd.service" DESC=x EXEC=/bin/true ENV= MEMMAX= WORKDIR=/ "PRE=ExecStartPre=-/bin/sh -c 'true'" >"$WORK/unit2"
+check grep -q "^ExecStartPre=-/bin/sh -c 'true'" "$WORK/unit2"
+render_template "$ROOT/templates/service/openrc.init" NAME=t DESC=x CMD=/bin/x ARGS=y ENV= LOG= WORKDIR=/ "PRE=start_pre() {
+    true
+}" >"$WORK/openrc2"
+check sh -n "$WORK/openrc2"
 
 # i18n: every key used in the code exists in both languages
 # shellcheck disable=SC2016

@@ -18,7 +18,7 @@ EOF
     printf '  %sv%s%s  sing-box %s  |  %s %b  |  %s\n' "$C_DIM" "$TB_VERSION" "$C_RESET" \
         "$(sb_installed_version 2>/dev/null || echo '-')" "$(t svc_core)" "$(svc_state_str "$SVC_CORE")" "$(link_host)"
     if [[ -n ${PROTOCOLS:-} ]]; then
-        printf '  %s%s: %s%s\n' "$C_DIM" "$(t protocols)" "$PROTOCOLS" "$C_RESET"
+        printf '  %s%s: %s  |  %s: %s%s\n' "$C_DIM" "$(t protocols)" "$PROTOCOLS" "$(t users_title)" "$(( $(users_count) + 1 ))" "$C_RESET"
     fi
     hr
 }
@@ -181,6 +181,9 @@ panel() {
         panel_item 13 "$(t m_update_core)"
         panel_item 14 "$(t m_backup)"
         panel_item 15 "$(t m_uninstall)"
+        panel_item 16 "$(t m_users)"
+        panel_item 17 "$(t m_monitor)"
+        panel_item 18 "$(t m_tools)"
         panel_item 0  "$(t m_exit)"
         hr
         sel=$(ask "$(t choose)" "")
@@ -200,6 +203,9 @@ panel() {
             13) need_installed && { ( sb_update ) || true; pause; } ;;
             14) need_installed && { ( menu_backup ) || true; cfg_load; pause; } ;;
             15) ( cmd_uninstall ) || true; [[ -d $TB_DIR ]] || exit 0; pause ;;
+            16) need_installed && { ( menu_users ) || true; cfg_load; } ;;
+            17) need_installed && { ( menu_monitor ) || true; cfg_load; } ;;
+            18) need_installed && { ( menu_tools ) || true; cfg_load; } ;;
             0|q|Q) exit 0 ;;
             '') ;;
             *) warn "$(t invalid_choice)"; sleep 1 ;;

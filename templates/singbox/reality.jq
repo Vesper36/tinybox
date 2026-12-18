@@ -1,12 +1,11 @@
 # VLESS + REALITY + Vision (TCP)
+# Inputs: $users (array of {name, uuid}) plus the scalar arguments below
 {
   type: "vless",
   tag: "vless-reality",
   listen: $listen,
   listen_port: ($port | tonumber),
-  users: [
-    { name: "tinybox", uuid: $uuid, flow: "xtls-rprx-vision" }
-  ],
+  users: ($users | map({ name, uuid, flow: "xtls-rprx-vision" })),
   tls: {
     enabled: true,
     server_name: $sni,

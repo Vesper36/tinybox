@@ -65,8 +65,17 @@ sb_update() {
         cfg_set SB_VERSION "$cur"
         return 1
     fi
+    svc_restart "$SVC_CORE" || true
+    sleep 2
+    if ! svc_active "$SVC_CORE"; then
+        warn "$(t sb_rollback_start)"
+        mv -f "$TB_SB.bak" "$TB_SB"
+        cfg_set SB_VERSION "$cur"
+        svc_restart "$SVC_CORE" || true
+        return 1
+    fi
     rm -f "$TB_SB.bak"
-    svc_restart "$SVC_CORE"
+    ok "$(t svc_running)"
 }
 
 sb_check_config() {
@@ -88,13 +97,14 @@ mem_limits() {
 }
 
 # ---------- generic service handling ----------
-svc_write() { # NAME DESCRIPTION EXEC [GOMEMLIMIT] [MEMMAX]
-    local name=$1 desc=$2 exec=$3 gml=${4:-} mmax=${5:-} env='' memline='' logline=''
+svc_write() { # NAME DESCRIPTION EXEC [GOMEMLIMIT] [MEMMAX] [PRE_COMMAND]
+    local name=$1 desc=$2 exec=$3 gml=${4:-} mmax=${5:-} pre=${6:-} env='' memline='' logline='' preline=''
     if [[ $INIT_SYS == systemd ]]; then
         [[ -n $gml ]] && env="Environment=GOMEMLIMIT=$gml"
         [[ -n $mmax ]] && memline="MemoryMax=$mmax"
+        [[ -n $pre ]] && preline="ExecStartPre=-/bin/sh -c '$pre'"
         render_template "$TB_HOME/templates/service/systemd.service" \
-            "DESC=$desc" "EXEC=$exec" "ENV=$env" "MEMMAX=$memline" "WORKDIR=$TB_DIR" \
+            "DESC=$desc" "EXEC=$exec" "ENV=$env" "MEMMAX=$memline" "WORKDIR=$TB_DIR" "PRE=$preline" \
             >"/etc/systemd/system/${name}.service"
         systemctl daemon-reload
         systemctl enable "$name" >/dev/null 2>&1 || true
@@ -104,8 +114,12 @@ svc_write() { # NAME DESCRIPTION EXEC [GOMEMLIMIT] [MEMMAX]
             logline="output_log=\"/var/log/${name}.log\"
 error_log=\"/var/log/${name}.log\""
         fi
+        [[ -n $pre ]] && preline="start_pre() {
+    $pre
+    return 0
+}"
         render_template "$TB_HOME/templates/service/openrc.init" \
-            "NAME=$name" "DESC=$desc" "CMD=${exec%% *}" "ARGS=${exec#* }" "ENV=$env" "LOG=$logline" "WORKDIR=$TB_DIR" \
+            "NAME=$name" "DESC=$desc" "CMD=${exec%% *}" "ARGS=${exec#* }" "ENV=$env" "LOG=$logline" "WORKDIR=$TB_DIR" "PRE=$preline" \
             >"/etc/init.d/${name}"
         chmod 755 "/etc/init.d/${name}"
         rc-update add "$name" default >/dev/null 2>&1 || true
@@ -154,12 +168,12 @@ svc_active() {
 sb_write_service() {
     local lim gml mmax
     lim=$(mem_limits); gml=${lim%% *}; mmax=${lim#* }
-    svc_write "$SVC_CORE" "TinyBox proxy service (sing-box)" "$TB_SB run -c $TB_SB_CONF" "$gml" "$mmax"
+    svc_write "$SVC_CORE" "TinyBox proxy service (sing-box)" "$TB_SB run -c $TB_SB_CONF" "$gml" "$mmax" "$(nft_boot_cmd)"
 }
 
 core_restart() {
     sb_check_config || die "$(t config_invalid)"
-    svc_restart "$SVC_CORE"
+    svc_restart "$SVC_CORE" || true
     sleep 1
     if svc_active "$SVC_CORE"; then ok "$(t svc_running)"; else err "$(t svc_failed)"; return 1; fi
 }

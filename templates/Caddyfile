@@ -13,6 +13,23 @@
 {{SITE}} {
 	{{?TLS}}
 	root * {{ROOT}}
+	# http(s)://HOST:PORT/<token>/ picks the format from the client's User-Agent
+	route {
+		@tbclash {
+			path_regexp ^/[0-9a-f]{32}/$
+			header_regexp User-Agent (?i)(clash|mihomo|stash|flclash|nyanpasu)
+		}
+		rewrite @tbclash {path}clash.yaml
+		@tbsingbox {
+			path_regexp ^/[0-9a-f]{32}/$
+			header_regexp User-Agent (?i)(sing-box|singbox|^sf[aimt]/)
+		}
+		rewrite @tbsingbox {path}singbox.json
+		@tbauto path_regexp ^/[0-9a-f]{32}/$
+		rewrite @tbauto {path}sub
+	}
+	@tbhidden path /cgi-bin/* */.name
+	respond @tbhidden 404
 	file_server
 	header {
 		-Server

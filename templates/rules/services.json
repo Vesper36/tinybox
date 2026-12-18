@@ -1,0 +1,10 @@
+{
+  "openai": ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com", "openai.org", "chat.com"],
+  "claude": ["anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com"],
+  "gemini": ["gemini.google.com", "bard.google.com", "aistudio.google.com", "generativelanguage.googleapis.com", "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com", "proactivebackend-pa.googleapis.com", "notebooklm.google.com"],
+  "netflix": ["netflix.com", "netflix.net", "nflxext.com", "nflximg.com", "nflximg.net", "nflxso.net", "nflxvideo.net", "fast.com"],
+  "disney": ["disneyplus.com", "disney-plus.net", "dssott.com", "bamgrid.com", "disneystreaming.com", "disney.api.edge.bamgrid.com"],
+  "youtube": ["youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com"],
+  "tiktok": ["tiktok.com", "tiktokv.com", "tiktokcdn.com", "byteoversea.com", "ibytedtos.com", "ttwstatic.com", "muscdn.com"],
+  "spotify": ["spotify.com", "scdn.co", "spotifycdn.com"]
+}

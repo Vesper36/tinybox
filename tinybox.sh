@@ -5,7 +5,8 @@
 
 set -euo pipefail
 
-TB_VERSION=1.0.0
+TB_VERSION=1.1.0
+TB_SCHEMA_VERSION=2
 REPO_OWNER="Vesper36"
 REPO_NAME=tinybox
 
@@ -25,7 +26,7 @@ TB_HOME=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 export PATH="$TB_BIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 umask 022
 
-for _f in utils i18n env firewall optimize singbox protocols subscription domain maintain panel; do
+for _f in utils i18n env firewall optimize singbox protocols subscription users traffic watch unlock merge domain maintain panel; do
     # shellcheck disable=SC1090
     . "$TB_HOME/lib/$_f.sh"
 done
@@ -39,18 +40,35 @@ TinyBox $TB_VERSION - sing-box installer & panel
 Usage: tinybox [command] [options]      (no command opens the interactive panel; alias: tb)
 
 Install
-  install [--protocols reality,hy2,tuic,ss,ws] [--name NAME] [--dns DNS] [--sni SNI]
+  install [--protocols reality,hy2,tuic,ss,anytls,ws] [--name NAME] [--dns DNS] [--sni SNI]
           [--nat-range START-END] [--host HOST] [--port proto=PORT]... [--low-mem auto|on|off]
-          [--optimize|--no-optimize] [--block-bt 0|1] [--block-private 0|1] [--log] [--regen] [--yes]
+          [--hop START-END] [--no-traffic] [--optimize|--no-optimize] [--block-bt 0|1]
+          [--block-private 0|1] [--log] [--regen] [--yes]
 Nodes & subscription
-  sub | nodes [--qr]          show share links and subscription URLs
-  add PROTO [PORT]            enable a protocol (reality hy2 tuic ss ws)
+  sub | nodes [--qr]          show share links and subscription URLs (…/<token>/ picks the format by client)
+  add PROTO [PORT]            enable a protocol (reality hy2 tuic ss anytls ws)
   remove PROTO                disable a protocol
   port PROTO PORT             change the port of a protocol
   rename PROTO NAME           rename one node;  rename --prefix NAME  renames all
   rotate-token                new random subscription path
   regen-keys                  regenerate UUID, keys and passwords (old links stop working)
   host HOST|auto              override the address used in links (e.g. a DDNS name)
+  sub-allow CIDR,..|off       only these client networks may fetch the subscription (busybox)
+  merge add URL [--prefix P] | remove N | list | refresh
+                              add other servers' nodes to this server's subscription
+Users
+  user list | add NAME [--quota GB] [--expire YYYY-MM-DD|30d] [--reset-day N]
+  user show NAME [--qr] | set NAME [...] | enable|disable|reset|rotate|del NAME
+Traffic & monitoring
+  traffic [show|reset|on|off] per-user / per-node usage (nftables counters)
+  health                      check services and ports now (restarts what is down)
+  notify tg TOKEN CHAT_ID | test | off | events LIST | report-hour H|off | report
+Routing & tools
+  sni [test|auto|set DOMAIN]  measure Reality targets from this server and pick the fastest
+  unlock [--warp]             check ChatGPT / Claude / Gemini / Netflix / Disney+ / YouTube / TikTok
+  warp on [SERVICES] | off | services LIST | domains LIST | status
+  hop START-END | off         Hysteria2 port hopping
+  snapshot list | create [LABEL] | restore N
 Domain / HTTPS
   domain set DOMAIN [--method http|cloudflare|caddy] [--cf-token T] [--email E] [--redirect]
   domain show | domain remove | domain redirect on|off | domain cdn-addr ADDR
@@ -61,7 +79,7 @@ System
   status | logs [-f] | speedtest | env
   start | stop | restart
   optimize [--revert|--status] | ssh
-  update                      update TinyBox scripts
+  update                      update TinyBox scripts (snapshot first, automatic rollback)
   update-core                 update sing-box (rolls back if the config check fails)
   backup [FILE] | restore FILE
   uninstall [--yes] [--purge]
@@ -137,8 +155,8 @@ main() {
         logs) cmd_logs "${1:-}" ;;
         speedtest|speed) cmd_speedtest ;;
         env) detect_network; env_report ;;
-        start) needs_install; svc_start "$SVC_CORE"; svc_start "$SVC_SUB" || true; ok "$(t svc_running)" ;;
-        stop) svc_stop "$SVC_CORE"; svc_stop "$SVC_SUB"; ok "$(t stopped)" ;;
+        start) needs_install; cfg_unset CORE_STOPPED; svc_start "$SVC_CORE"; svc_start "$SVC_SUB" || true; ok "$(t svc_running)" ;;
+        stop) [[ -f $TB_CONF ]] && cfg_set CORE_STOPPED 1; svc_stop "$SVC_CORE"; svc_stop "$SVC_SUB"; ok "$(t stopped)" ;;
         restart) needs_install; core_restart; svc_restart "$SVC_SUB" || true ;;
         optimize)
             case ${1:-} in
@@ -152,8 +170,20 @@ main() {
         backup) needs_install; cmd_backup "${1:-}" ;;
         restore) cmd_restore "${1:-}" ;;
         uninstall) cmd_uninstall "$@" ;;
+        user|users) needs_install; cmd_user "$@" ;;
+        traffic) needs_install; cmd_traffic "$@" ;;
+        health) needs_install; cmd_health ;;
+        notify) needs_install; cmd_notify "$@" ;;
+        sni) needs_install; cmd_sni "$@" ;;
+        unlock) cmd_unlock "${1:-}" ;;
+        warp) needs_install; cmd_warp "$@" ;;
+        hop) needs_install; [[ -n ${1:-} ]] || die "usage: tinybox hop START-END|off"; hop_set "$1" ;;
+        merge) needs_install; cmd_merge "$@" ;;
+        sub-allow) needs_install; cmd_sub_allow "${1:-}" ;;
+        snapshot|snapshots) needs_install; cmd_snapshot "$@" ;;
         # internal hooks
-        _regen) needs_install; apply_all; sub_server_setup ;;
+        _regen) needs_install; migrate; apply_all; sub_server_setup; tick_install ;;
+        _tick) cmd_tick ;;
         _cert-reload) cert_reload ;;
         _acme-pre) if [[ ${SUB_BACKEND:-} == caddy ]] && port_in_use 80 tcp; then svc_stop "$SVC_SUB"; fi ;;
         _acme-post) svc_exists "$SVC_SUB" && { svc_start "$SVC_SUB" || true; } ;;

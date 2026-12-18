@@ -11,6 +11,7 @@ directory="{{WORKDIR}}"
 rc_ulimit="-n 1048576"
 {{?LOG}}
 {{?ENV}}
+{{?PRE}}
 
 depend() {
     need net

@@ -1,12 +1,11 @@
 # VLESS + WebSocket + TLS, intended to sit behind a CDN (e.g. Cloudflare)
+# Inputs: $users (array of {name, uuid})
 {
   type: "vless",
   tag: "vless-ws",
   listen: $listen,
   listen_port: ($port | tonumber),
-  users: [
-    { name: "tinybox", uuid: $uuid }
-  ],
+  users: ($users | map({ name, uuid })),
   transport: {
     type: "ws",
     path: $path,

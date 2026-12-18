@@ -1,12 +1,11 @@
 # TUIC v5 (UDP)
+# Inputs: $users (array of {name, uuid, password})
 {
   type: "tuic",
   tag: "tuic",
   listen: $listen,
   listen_port: ($port | tonumber),
-  users: [
-    { name: "tinybox", uuid: $uuid, password: $password }
-  ],
+  users: ($users | map({ name, uuid, password })),
   congestion_control: "bbr",
   tls: {
     enabled: true,

@@ -14,15 +14,22 @@
 
 TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-box) 部署与管理工具。一条命令完成环境检测、系统优化、内核安装、协议配置、订阅生成和防火墙放行；之后通过 `tinybox`（或 `tb`）菜单完成日常管理。它只管理自己创建的文件与服务，可以与机器上已有的其他代理并存，卸载后系统恢复原状。
 
+**为什么选 TinyBox**：多用户配额、流量统计、健康检查、Telegram 通知、WARP 分流、端口跳跃、多服务器聚合订阅都在一个 Bash 工具里完成，而**常驻进程只有 sing-box 本身和一个约 1 MB 的 busybox 订阅服务**：没有 Web 面板、没有数据库、没有 nginx / cloudflared 常驻。流量由内核 nftables 计数，后台任务由每 5 分钟运行一次的 systemd timer 完成。实测 925 MB 内存的 VPS 上，5 个协议、3 个用户、WARP 分流同时开启时 sing-box RSS 约 56-58 MB。
+
 ## 目录
 
 - [特性](#特性)
+- [与同类工具对比](#与同类工具对比)
 - [支持的系统](#支持的系统)
 - [一键安装](#一键安装)
 - [快速上手](#快速上手)
 - [管理面板](#管理面板)
 - [命令行用法](#命令行用法)
 - [订阅与客户端](#订阅与客户端)
+- [多用户与流量](#多用户与流量)
+- [监控与通知](#监控与通知)
+- [解锁、WARP 与端口跳跃](#解锁warp-与端口跳跃)
+- [升级、快照与回滚](#升级快照与回滚)
 - [域名与 HTTPS](#域名与-https)
 - [NAT VPS](#nat-vps)
 - [系统优化](#系统优化)
@@ -34,18 +41,56 @@ TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-
 
 ## 特性
 
+**部署**
 - **默认双协议**：VLESS + Reality + Vision（TCP 443）与 Hysteria2（UDP 443，Salamander 混淆，自签证书通过 `pinSHA256` 固定）。
-- **可选协议**：TUIC v5、Shadowsocks-2022（适合 NAT 机与中转）、VLESS-WS-TLS（配合 CDN，需要域名）。
-- **三种订阅格式**：通用 Base64、Clash Meta / mihomo YAML（fake-ip、关闭 IPv6、国内直连规则、代理分组）、sing-box 客户端 JSON（TUN + fake-ip）。
-- **订阅服务**：随机高位端口 + 32 位随机十六进制路径；优先使用 busybox httpd（约 1 MB 内存），不可用时使用 Caddy；配置域名后自动切换为 HTTPS。
-- **域名模式**：DNS 解析校验，acme.sh HTTP-01、Cloudflare DNS API 或 Caddy 自动申请证书；Hysteria2 / TUIC 自动换用正式证书，不再需要 insecure；可选 HTTP 到 HTTPS 跳转。
+- **可选协议**：TUIC v5、Shadowsocks-2022（适合 NAT 机与中转）、AnyTLS、VLESS-WS-TLS（配合 CDN，需要域名）。
+- **Reality 目标自动优选**：从服务器实测候选站点的 TLS 1.3 + HTTP/2 握手耗时，选最快的；`tinybox sni` 随时重测与切换。
 - **环境自适应**：识别系统、包管理器、init（systemd / OpenRC）、架构、虚拟化类型（KVM / OpenVZ / LXC / incus / Docker）、内存、磁盘、IPv4 / IPv6、NAT、BBR 支持和已占用端口。
 - **低内存模式**：按内存自动设置 `GOMEMLIMIT` 和 systemd `MemoryMax`，适合 128 MB 起步的小内存机器。
 - **可还原的优化**：BBR + fq、按内存缩放的 TCP 缓冲区、小内存自动 swap、journald 限额、文件句柄上限；容器内自动跳过不允许的项目；`tinybox optimize --revert` 一键还原。
-- **隐私优先**：sing-box 日志默认关闭；可屏蔽 BT 与内网地址；服务端 DNS 可自定义（如解锁 DNS）。
-- **安全的更新**：sing-box 从官方 GitHub Release 下载并校验 SHA256；更新后配置校验失败会自动回滚。
-- **完整生命周期**：添加/移除协议、改端口、重命名节点、轮换订阅路径、重新生成密钥、备份/恢复、干净卸载。
+
+**订阅**
+- **一个地址适配所有客户端**：`…/<token>/` 按 User-Agent 返回 Clash Meta / mihomo YAML、sing-box JSON 或 Base64；原有的固定文件地址继续可用。
+- **用量显示**：设置了配额或到期日的用户，订阅返回 `Subscription-Userinfo`，客户端可直接显示已用流量与到期时间。
+- **防扫描**：随机高位端口 + 128 位随机路径，未知路径一律 404；可选 IP 白名单（`tinybox sub-allow`）；配置域名后自动切换 HTTPS。
+- **多服务器聚合**：`tinybox merge add <另一台的订阅>`，把多台服务器的节点合进一个订阅，每小时自动刷新，对方离线时保留上次内容。
+
+**用户与流量**
+- **多用户**：每个用户独立的 UUID / 密码与订阅地址；流量配额、到期日、每月重置日；超额或到期自动停用，条件解除后自动恢复。
+- **无守护进程的流量统计**：每个用户一个路由标记，由内核 nftables 计数器统计，按用户、按节点查看（`tinybox traffic`）。
+
+**运维**
+- **状态面板**：服务运行时长、内存、每个节点的监听状态与流量、每个用户的用量（`tinybox status`）。
+- **健康检查**：每 5 分钟检查服务与全部端口，异常时先复查，再校验配置并自动重启；证书到期前提醒。
+- **Telegram 通知**：服务异常、证书将到期、用户超额 / 到期、每日日报，可按事件开关。
+- **安全的更新**：sing-box 下载后校验官方 SHA256，配置校验或启动失败自动回滚；脚本更新前自动快照，失败自动回滚；`tinybox snapshot` 手动快照与恢复。
+
+**路由**
+- **解锁检测**：ChatGPT、Claude、Gemini、Netflix、Disney+、YouTube Premium、TikTok，可分别以服务器出口和 WARP 出口检测。
+- **WARP 分流**：只把选定服务（如 OpenAI、Claude、Gemini、Netflix）经 Cloudflare WARP 出去，使用 sing-box 内置 WireGuard，无额外进程；也支持自定义解锁 DNS。
+- **Hysteria2 端口跳跃**：nftables 转发一段 UDP 端口，自动避开已占用端口，重启后自动恢复，并写入链接、mihomo 与 sing-box 配置。
+- **隐私优先**：sing-box 日志默认关闭；默认屏蔽 BT 与内网地址；服务端 DNS 可自定义。
+
+**其他**
+- **完整生命周期**：添加/移除协议、改端口、重命名节点、轮换订阅路径、重新生成密钥、备份/恢复、干净卸载（含定时任务与 nftables 表）。
 - **中英双语**：默认中文，`LANG` 为英文环境或使用 `--lang en` 时显示英文。
+
+## 与同类工具对比
+
+同类工具大致分两类：Bash 一键脚本（如 fscarmen/sing-box、233boy/sing-box、mack-a/v2ray-agent），以及带数据库的 Web 面板（如 3x-ui、s-ui）。TinyBox 的取舍是：用脚本的体量，提供面板类工具常见的用户、流量与运维能力，且不增加常驻进程。
+
+| 能力 | TinyBox 的实现 | 额外常驻开销 |
+| --- | --- | --- |
+| 多用户、配额、到期 | 用户写入同一组 sing-box 入站；定时任务执行停用与恢复 | 无 |
+| 流量统计 | 每个用户一个路由标记，内核 nftables 计数 | 无 |
+| 按客户端自动给订阅格式 | busybox httpd 的 sh CGI（Caddy 模式下用请求头匹配） | 无（沿用 1.0 的订阅服务，约 1 MB） |
+| 健康检查、Telegram 通知 | systemd timer / cron，每 5 分钟运行约 1-2 秒 | 无 |
+| WARP 分流 | sing-box 内置 WireGuard endpoint | 无新进程 |
+| 端口跳跃 | 独立 nftables 表，重启后由服务启动前恢复 | 无 |
+| 多服务器聚合订阅 | 每小时拉取并缓存对方订阅 | 无 |
+| 升级回滚 | 升级前快照，失败自动恢复 | 无 |
+
+刻意不做：Web 面板与数据库、十余种协议全量部署、常驻 nginx / cloudflared、按 IP 数限制设备。需要这些能力时，上述其他项目更合适。各项目的功能与常见问题整理见 [docs/comparison.md](docs/comparison.md)。
 
 ## 支持的系统
 
@@ -111,8 +156,8 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
     |_|  |_|_| |_|\__, |____/ \___/_/\_\
                    __/ |
                   |___/
-  v1.0.0  sing-box 1.14.10  |  代理服务 运行中  |  203.0.113.10
-  协议: reality,hy2,tuic,ss
+  v1.1.0  sing-box 1.14.10  |  代理服务 运行中  |  203.0.113.10
+  协议: reality,hy2,tuic,ss,anytls  |  用户: 3
 ------------------------------------------------------------
    1) 安装 / 重装
    2) 查看节点与订阅
@@ -129,6 +174,9 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
   13) 更新 sing-box
   14) 备份 / 恢复
   15) 卸载
+  16) 用户管理（配额 / 到期）
+  17) 流量 / 健康检查 / 通知
+  18) 工具：Reality 目标 / 解锁 / WARP / 端口跳跃 / 聚合订阅 / 快照
    0) 退出
 ------------------------------------------------------------
 ? 请选择:
@@ -138,22 +186,33 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 
 ```text
 == 运行状态 ==
-  TinyBox          1.0.0
+  TinyBox          1.1.0
   sing-box         1.14.10
-  代理服务         运行中
+  代理服务         运行中  up 2d 4h
   订阅服务         运行中 (busybox)
-  RSS              52.3 MB
+  定时任务         运行中
+  RSS              56.3 MB   (系统 552 / 925 MB)
   内存限制         220MiB 500M
   BBR              bbr
   DNS              1.1.1.1
   日志             off
   节点地址         203.0.113.10
+  端口跳跃         20000-20999 -> 443
+  WARP             openai,claude,gemini
+  流量统计         on
 
-  UK-Tiny-Reality        VLESS-Reality-Vision     443    tcp:listen
-  UK-Tiny-Hy2            Hysteria2                443    udp:listen
-  UK-Tiny-TUIC           TUIC v5                  28850  udp:listen
-  UK-Tiny-SS2022         Shadowsocks-2022         41861  tcp:listen udp:listen
+  节点                   协议                     端口   状态                   流量统计
+  UK-Tiny-Reality        VLESS-Reality-Vision     443    tcp:listen             15.92 GB
+  UK-Tiny-Hy2            Hysteria2                443    udp:listen             16.49 GB
+  UK-Tiny-TUIC           TUIC v5                  28850  udp:listen             1.02 GB
+  UK-Tiny-SS2022         Shadowsocks-2022         41861  tcp:listen udp:listen  3.90 GB
+  UK-Tiny-AnyTLS         AnyTLS                   37254  tcp:listen             1.96 GB
   subscription           busybox                  45253  tcp:listen
+
+  用户名                 状态         已用流量 (统计起始 2026-12-01)
+  default                管理员       17.42 GB
+  alice                  正常         11.62 GB / 100 GB
+  bob                    已到期       2.10 GB
 ```
 
 ## 命令行用法
@@ -162,7 +221,7 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 | --- | --- |
 | `tinybox install [选项]` | 安装或重装（保留已有密钥和端口） |
 | `tinybox sub [--qr]` | 显示分享链接、订阅地址（可显示二维码） |
-| `tinybox add <协议> [端口]` / `remove <协议>` | 启用 / 停用协议：`reality` `hy2` `tuic` `ss` `ws` |
+| `tinybox add <协议> [端口]` / `remove <协议>` | 启用 / 停用协议：`reality` `hy2` `tuic` `ss` `anytls` `ws` |
 | `tinybox port <协议> <端口>` | 修改端口 |
 | `tinybox rename <协议> <名称>` / `rename --prefix <前缀>` | 重命名单个节点 / 全部节点 |
 | `tinybox domain set <域名> [--method http\|cloudflare\|caddy]` | 配置域名与证书 |
@@ -171,9 +230,20 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 | `tinybox log on\|off` / `low-mem auto\|on\|off` | 日志开关 / 低内存模式 |
 | `tinybox rotate-token` / `regen-keys` | 更换订阅路径 / 重新生成全部密钥 |
 | `tinybox host <地址>\|auto` | 链接中使用的地址（如 DDNS 域名） |
+| `tinybox user list\|add\|show\|set\|enable\|disable\|reset\|rotate\|del` | 多用户、配额、到期，见 [docs/users.md](docs/users.md) |
+| `tinybox traffic [show\|reset\|on\|off]` | 按用户 / 节点的流量统计 |
+| `tinybox health` | 立即健康检查（异常自动重启） |
+| `tinybox notify tg <Token> <ChatID>` / `test` / `events` / `report-hour` / `off` | Telegram 通知，见 [docs/monitoring.md](docs/monitoring.md) |
+| `tinybox sni [test\|auto\|set 域名]` | 测试并选择 Reality 目标站点 |
+| `tinybox unlock [--warp]` | 流媒体与 ChatGPT / Claude / Gemini 等服务的可用性检测 |
+| `tinybox warp on [服务]\|off\|services\|domains\|status` | WARP 分流，见 [docs/routing.md](docs/routing.md) |
+| `tinybox hop <起-止>\|off` | Hysteria2 端口跳跃 |
+| `tinybox merge add <订阅> [--prefix P]` / `list` / `remove N` / `refresh` | 聚合其他服务器的节点 |
+| `tinybox sub-allow <网段,…>\|off` | 订阅访问白名单 |
+| `tinybox snapshot list\|create\|restore N` | 配置快照与回滚 |
 | `tinybox status` / `logs [-f]` / `speedtest` / `env` | 状态 / 日志 / 测速 / 环境信息 |
 | `tinybox optimize [--revert\|--status]` / `ssh` | 系统优化 / SSH 加固子菜单 |
-| `tinybox update` / `update-core` | 更新脚本 / 更新 sing-box |
+| `tinybox update` / `update-core` | 更新脚本（先快照，失败自动回滚）/ 更新 sing-box（校验或启动失败自动回滚） |
 | `tinybox backup [文件]` / `restore <文件>` | 备份 / 恢复 |
 | `tinybox uninstall [--yes] [--purge]` | 卸载 |
 
@@ -181,7 +251,7 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 
 | 选项 | 说明 |
 | --- | --- |
-| `--protocols reality,hy2,tuic,ss,ws` | 启用的协议（默认 `reality,hy2`） |
+| `--protocols reality,hy2,tuic,ss,anytls,ws` | 启用的协议（默认 `reality,hy2`） |
 | `--name NAME` | 节点名称前缀（默认主机名），生成 `NAME-Reality`、`NAME-Hy2` 等 |
 | `--dns DNS` | 服务端 DNS |
 | `--sni HOST` | Reality 目标站点（默认自动探测支持 TLS 1.3 + H2 的站点） |
@@ -191,6 +261,8 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 | `--low-mem auto\|on\|off` | 低内存模式（默认 auto：内存 ≤ 1 GB 时启用） |
 | `--optimize` / `--no-optimize` | 是否应用系统优化（不指定时交互询问，`--yes` 时默认应用） |
 | `--block-bt 0\|1` / `--block-private 0\|1` | 屏蔽 BT / 内网地址（默认均为 1） |
+| `--hop 20000-20999` | 开启 Hysteria2 端口跳跃 |
+| `--no-traffic` | 不启用流量统计 |
 | `--log` | 开启 sing-box 日志 |
 | `--regen` | 重装时重新生成所有密钥 |
 | `--yes` | 非交互，全部使用默认值 |
@@ -198,10 +270,11 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 
 ## 订阅与客户端
 
-安装后会得到四个地址（`<token>` 为 32 位随机串）：
+安装后会得到以下地址（`<token>` 为 32 位随机串）。**推荐直接使用第一个**，它会按客户端自动返回合适的格式：
 
 | 地址 | 适用 |
 | --- | --- |
+| `http(s)://HOST:PORT/<token>/` | 自动识别：Clash 系得到 YAML，sing-box 得到 JSON，其他得到 Base64 |
 | `http(s)://HOST:PORT/<token>/sub` | 通用 Base64：v2rayN、v2rayNG、Shadowrocket、NekoBox、Sub-Store |
 | `http(s)://HOST:PORT/<token>/clash.yaml` | Clash Verge Rev、mihomo、FlClash、Stash |
 | `http(s)://HOST:PORT/<token>/singbox.json` | sing-box 官方客户端（SFA / SFI / SFM，需 1.12 及以上） |
@@ -217,7 +290,59 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 | **NekoBox**（Android） | 分组 → 新建分组 → 类型订阅 → 填 `…/sub` |
 | **Stash**（iOS） | 配置 → 从 URL 下载 → 填 `…/clash.yaml` |
 
-客户端版本建议：Reality 需要 Xray-core 1.8+ / mihomo / sing-box；Hysteria2 的 Salamander 混淆需要较新的 v2rayN、Shadowrocket、mihomo 或 sing-box。详见 [docs/subscription.md](docs/subscription.md) 与 [docs/protocols.md](docs/protocols.md)。
+客户端版本建议：Reality 需要 Xray-core 1.8+ / mihomo / sing-box；Hysteria2 的 Salamander 混淆需要较新的 v2rayN、Shadowrocket、mihomo 或 sing-box；AnyTLS 需要 sing-box 1.12+ 或 mihomo。详见 [docs/subscription.md](docs/subscription.md) 与 [docs/protocols.md](docs/protocols.md)。
+
+多台服务器合成一个订阅：
+
+```bash
+tinybox merge add http://203.0.113.20:41234/<token>/ --prefix JP
+```
+
+## 多用户与流量
+
+```bash
+tinybox user add alice --quota 100 --expire 2027-06-30   # 100 GB，到期日
+tinybox user add bob --expire 30d --reset-day 1          # 30 天，每月 1 日清零
+tinybox user show alice --qr                             # 链接、专属订阅地址、二维码
+tinybox user list
+tinybox traffic                                          # 按用户 / 节点的用量
+```
+
+- 每个用户有独立的凭据与订阅地址，共用同一组端口；Shadowsocks-2022 仅管理员可用。
+- 超出配额或到期自动停用；调高配额、延长到期或每月重置后自动恢复。
+- 流量由内核 nftables 计数器统计（TinyBox 独立的 `inet tinybox` 表，不改动系统已有规则），没有常驻进程和数据库。部分容器不允许 nftables，此时多用户可用但没有用量统计。
+
+详见 [docs/users.md](docs/users.md)。
+
+## 监控与通知
+
+- `tinybox status`：运行时长、内存、节点监听状态与流量、用户用量。
+- `tinybox-tick` 定时任务每 5 分钟：汇总流量、执行配额与到期、健康检查（异常时复查后自动重启）、证书到期提醒、刷新聚合订阅。
+- Telegram：`tinybox notify tg <Bot Token> <Chat ID>`，事件包括服务异常、证书将到期、用户超额 / 到期、每日日报。
+
+详见 [docs/monitoring.md](docs/monitoring.md)。
+
+## 解锁、WARP 与端口跳跃
+
+```bash
+tinybox sni                    # 实测 Reality 候选站点，tinybox sni auto 应用最快的
+tinybox unlock                 # ChatGPT / Claude / Gemini / Netflix / Disney+ / YouTube / TikTok
+tinybox warp on openai,claude,gemini,netflix   # 只有这些服务经 WARP 出去
+tinybox unlock --warp          # 通过 WARP 出口再检测
+tinybox hop 20000-20999        # Hysteria2 端口跳跃
+```
+
+详见 [docs/routing.md](docs/routing.md)。
+
+## 升级、快照与回滚
+
+```bash
+tinybox update                 # 先自动快照，新版本重建配置或启动失败时自动回滚
+tinybox snapshot list
+tinybox snapshot restore 1
+```
+
+从 1.0 升级时 UUID、密码、密钥、端口和订阅地址全部保持不变，客户端无需任何操作。
 
 ## 域名与 HTTPS
 
@@ -267,7 +392,7 @@ SSH 加固（改端口、仅密钥登录）是**可选**的子菜单，默认不
 ## 安全与隐私
 
 - **不记录日志**：sing-box 日志默认关闭（`log.disabled`），需要排错时 `tinybox log on`，用完 `tinybox log off`。
-- **订阅防扫描**：随机高位端口 + 128 位随机路径，根路径与错误路径不返回内容；泄露后 `tinybox rotate-token` 即可失效旧地址。
+- **订阅防扫描**：随机高位端口 + 128 位随机路径，根路径与错误路径不返回内容；泄露后 `tinybox rotate-token`（用户为 `tinybox user rotate`）即可失效旧地址；可用 `tinybox sub-allow` 限制来源网段。
 - **证书固定**：无域名时，Hysteria2 / TUIC 链接携带 `pinSHA256`，mihomo 使用 `fingerprint`，sing-box 客户端直接内嵌证书，不是简单跳过验证。
 - **防泄露建议**：客户端使用 TUN 模式 + fake-ip，并关闭 IPv6（生成的 mihomo 与 sing-box 配置已默认如此），可避免 DNS 与 WebRTC 泄露。
 - **服务端防滥用**：默认屏蔽 BT 与访问服务器内网地址。
@@ -296,7 +421,7 @@ SSH 加固（改端口、仅密钥登录）是**可选**的子菜单，默认不
 tinybox uninstall
 ```
 
-卸载会停止并删除 TinyBox 创建的服务、关闭它开放的防火墙端口、还原系统优化、移除证书与 acme.sh 定时任务，并删除 `/etc/tinybox`。通过包管理器安装的通用依赖（curl、jq 等）会保留。详见 [docs/uninstall.md](docs/uninstall.md)。
+卸载会停止并删除 TinyBox 创建的服务与定时任务、删除它的 nftables 表、关闭它开放的防火墙端口、还原系统优化、移除证书与 acme.sh 定时任务，并删除 `/etc/tinybox`。通过包管理器安装的通用依赖（curl、jq 等）会保留。详见 [docs/uninstall.md](docs/uninstall.md)。
 
 ## 免责声明
 
