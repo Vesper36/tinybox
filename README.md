@@ -14,7 +14,7 @@
 
 TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-box) 部署与管理工具。一条命令完成环境检测、系统优化、内核安装、协议配置、订阅生成和防火墙放行；之后通过 `tinybox`（或 `tb`）菜单完成日常管理。它只管理自己创建的文件与服务，可以与机器上已有的其他代理并存，卸载后系统恢复原状。
 
-**为什么选 TinyBox**：多用户配额、流量统计、健康检查、Telegram 通知、WARP 分流、端口跳跃、多服务器聚合订阅都在一个 Bash 工具里完成，而**常驻进程只有 sing-box 本身和一个约 1 MB 的 busybox 订阅服务**：没有 Web 面板、没有数据库、没有 nginx / cloudflared 常驻。流量由内核 nftables 计数，后台任务由每 5 分钟运行一次的 systemd timer 完成。实测 925 MB 内存的 VPS 上，5 个协议、3 个用户、WARP 分流同时开启时 sing-box RSS 约 56-58 MB。
+**为什么选 TinyBox**：多用户配额、流量统计、健康检查、Telegram 通知、WARP 分流、端口跳跃、多服务器聚合订阅都在一个 Bash 工具里完成，而**常驻进程只有 sing-box 本身和一个约 1 MB 的 busybox 订阅服务**：没有 Web 面板、没有数据库、没有 nginx / cloudflared 常驻。流量由内核 nftables 计数，后台任务由每 5 分钟运行一次的 systemd timer 完成。实测 925 MB 内存的 VPS 上，5 个协议、3 个用户、WARP 分流同时开启时，sing-box RSS 在 55-70 MB 之间。
 
 ## 目录
 

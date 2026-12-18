@@ -14,7 +14,7 @@
 
 TinyBox is a pure-Bash deployment and management tool for [sing-box](https://github.com/SagerNet/sing-box). A single command detects the environment, tunes the system, installs the core, configures protocols, builds subscriptions and opens firewall ports. Day-to-day management happens in the `tinybox` (or `tb`) menu. It only manages files and services it created, coexists with other proxies on the same machine, and leaves the system as it found it when uninstalled.
 
-**Why TinyBox**: multi-user quotas, traffic accounting, health checks, Telegram notifications, WARP routing, port hopping and multi-server subscriptions in one Bash tool, while **the only resident processes are sing-box itself and a ~1 MB busybox subscription server**: no web panel, no database, no resident nginx / cloudflared. Traffic is counted by kernel nftables counters and background work runs from a systemd timer every 5 minutes. On a 925 MB VPS with 5 protocols, 3 users and WARP routing enabled, sing-box used about 56-58 MB RSS.
+**Why TinyBox**: multi-user quotas, traffic accounting, health checks, Telegram notifications, WARP routing, port hopping and multi-server subscriptions in one Bash tool, while **the only resident processes are sing-box itself and a ~1 MB busybox subscription server**: no web panel, no database, no resident nginx / cloudflared. Traffic is counted by kernel nftables counters and background work runs from a systemd timer every 5 minutes. On a 925 MB VPS with 5 protocols, 3 users and WARP routing enabled, sing-box stayed between 55 and 70 MB RSS.
 
 ## Contents
 

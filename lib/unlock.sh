@@ -182,11 +182,15 @@ warp_temp_proxy() {
           dns: {servers: [{type: "local", tag: "local"}]}}' >"$cfg"
     "$TB_SB" run -c "$cfg" >/dev/null 2>&1 &
     pid=$!
+    # never leave the helper running, even when the check is interrupted
+    # shellcheck disable=SC2064
+    trap "kill $pid 2>/dev/null; rm -f '$cfg'" EXIT INT TERM
     sleep 3
-    UNLOCK_PROXY="socks5h://127.0.0.1:$port" "$fn"
+    UNLOCK_PROXY="socks5h://127.0.0.1:$port" "$fn" || true
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -f "$cfg"
+    trap - EXIT INT TERM
 }
 
 cmd_warp() {
