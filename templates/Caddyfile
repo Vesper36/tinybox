@@ -1,0 +1,22 @@
+# Managed by TinyBox - regenerated on every change.
+{
+	{{?AUTOHTTPS}}
+	admin off
+	persist_config off
+	storage file_system {
+		root {{STORAGE}}
+	}
+}
+
+{{?REDIRECT}}
+
+{{SITE}} {
+	{{?TLS}}
+	root * {{ROOT}}
+	file_server
+	header {
+		-Server
+		Cache-Control "no-store"
+		X-Content-Type-Options nosniff
+	}
+}

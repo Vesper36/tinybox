@@ -1,0 +1,34 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove IP addresses, UUIDs, passwords, keys and subscription tokens before posting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected and what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `tinybox env` (redact the IP lines) and `tinybox version`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from /var/log/tinybox.log and `tinybox logs` (enable with `tinybox log on`).
+      render: text
+  - type: input
+    id: client
+    attributes:
+      label: Client and version
+      placeholder: e.g. Clash Verge Rev 2.x / sing-box 1.12 / v2rayN 7.x

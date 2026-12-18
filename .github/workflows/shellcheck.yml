@@ -1,0 +1,32 @@
+name: ShellCheck
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: for f in install.sh tinybox.sh lib/*.sh tests/*.sh; do bash -n "$f"; done
+      - name: ShellCheck
+        run: shellcheck install.sh tinybox.sh lib/*.sh tests/*.sh
+
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq jq python3-yaml
+      - name: Download sing-box
+        run: |
+          tag=$(curl -fsSI https://github.com/SagerNet/sing-box/releases/latest | tr -d '\r' | awk -F/ 'tolower($0) ~ /^location:/ {print $NF}')
+          ver=${tag#v}
+          curl -fsSL -o sb.tgz "https://github.com/SagerNet/sing-box/releases/download/${tag}/sing-box-${ver}-linux-amd64.tar.gz"
+          tar -xzf sb.tgz
+          echo "SB=$PWD/sing-box-${ver}-linux-amd64/sing-box" >> "$GITHUB_ENV"
+      - name: Render and validate configs
+        run: bash tests/render_test.sh "$SB"

@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+# Managed by TinyBox
+
+name="{{NAME}}"
+description="{{DESC}}"
+command="{{CMD}}"
+command_args="{{ARGS}}"
+command_background=true
+pidfile="/run/{{NAME}}.pid"
+directory="{{WORKDIR}}"
+rc_ulimit="-n 1048576"
+{{?LOG}}
+{{?ENV}}
+
+depend() {
+    need net
+    after firewall
+}
