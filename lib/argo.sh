@@ -19,7 +19,7 @@ argo_host() {
 }
 
 cloudflared_install() {
-    local a bin tag url digest tmp
+    local a bin tag url tmp
     bin=$(ARGO_BIN)
     [[ -x $bin ]] && return 0
     case $ARCH in amd64) a=amd64 ;; arm64) a=arm64 ;; armv7|armv6) a=arm ;; 386) a=386 ;; *) die "$(t arch_unsupported "$ARCH_RAW")" ;; esac
@@ -28,13 +28,7 @@ cloudflared_install() {
     info "$(t downloading) cloudflared ${tag}"
     tmp=$(mktemp)
     fetch "$url" "$tmp" || { rm -f "$tmp"; die "$(t download_fail) $url"; }
-    digest=$(release_digest cloudflare/cloudflared "$tag" "cloudflared-linux-${a}")
-    if [[ -n $digest ]]; then
-        [[ $(sha256_of "$tmp") == "$digest" ]] || { rm -f "$tmp"; die "$(t checksum_bad) (cloudflared)"; }
-        ok "$(t checksum_ok) sha256:${digest:0:16}..."
-    else
-        warn "$(t checksum_skip)"
-    fi
+    verify_asset "$tmp" cloudflare/cloudflared "$tag" "cloudflared-linux-${a}"
     mkdir -p "$TB_BIN"
     install -m 755 "$tmp" "$bin"; rm -f "$tmp"
     "$bin" --version >/dev/null 2>&1 || { rm -f "$bin"; die "cloudflared does not run on this system"; }

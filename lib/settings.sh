@@ -102,10 +102,20 @@ settings_validate() {
             users) for x in ${v//,/ }; do user_valid_name "$x" || die "$(t bad_user_name "$x")"; done ;;
             warp) [[ $v == off || $v == on ]] || warp_services_valid "$v" ;;
             unlock-services) warp_services_valid "$v" ;;
-            sub-allow) [[ $v == off ]] || for x in ${v//,/ }; do [[ $x =~ ^[0-9.]+(/[0-9]+)?$ ]] || die "$(t bad_cidr "$x")"; done ;;
+            sub-allow) [[ $v == off ]] || for x in ${v//,/ }; do is_cidr4 "$x" || die "$(t bad_cidr "$x")"; done ;;
             tg) [[ $v == off ]] || die "$(t opt_bad_value --tg "$v" "off")" ;;
             tg-token) [[ $v =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || die "$(t tg_bad_token)" ;;
-            sni) [[ $v == auto || $v =~ ^[A-Za-z0-9.-]+$ ]] || die "$(t bad_domain "$v")" ;;
+            sni) [[ $v == auto || $v =~ $RE_HOST ]] || die "$(t bad_domain "$v")" ;;
+            ws-cdn|vmess-host|vmess-cdn|argo-cdn) [[ $v == off ]] || is_host "$v" || die "$(t opt_bad_value "--$k" "$v" "HOST|IP|off")" ;;
+            host) [[ $v == auto ]] || is_host "$v" || die "$(t opt_bad_value --host "$v" "HOST|IP|auto")" ;;
+            dns) cfg_valid SERVER_DNS "$v" || die "$(t opt_bad_value --dns "$v" "local|IP|https://HOST/PATH|tls://HOST")" ;;
+            unlock-dns) [[ $v == off ]] || cfg_valid UNLOCK_DNS "$v" || die "$(t opt_bad_value --unlock-dns "$v" "IP|https://HOST/PATH|off")" ;;
+            email) cfg_valid ACME_EMAIL "$v" || die "$(t opt_bad_value --email "$v" "user@example.com")" ;;
+            cf-token|cf-account) cfg_valid CF_TOKEN "$v" || die "$(t opt_bad_value "--$k" "***" "[A-Za-z0-9_-]")" ;;
+            argo-token) [[ $v == off ]] || cfg_valid ARGO_TOKEN "$v" || die "$(t opt_bad_value --argo-token "***" "TOKEN")" ;;
+            tg-chat) cfg_valid TG_CHAT "$v" || die "$(t opt_bad_value --tg-chat "$v" "CHAT_ID|@channel")" ;;
+            merge) ;;
+            *) [[ $v != *[[:cntrl:]]* ]] || die "$(t opt_bad_value "--${k#*:}" "?" "text")" ;;
         esac
     done
     return 0
@@ -173,16 +183,16 @@ settings_apply_config() {
         proto_enabled ss && proto_init ss
     fi
     has_opt ws-path && cfg_set WS_PATH "${OPT[ws-path]}"
-    has_opt ws-cdn && cfg_or_unset WS_CDN_ADDR "${OPT[ws-cdn]}"
+    has_opt ws-cdn && cfg_or_unset WS_CDN_ADDR "$(host_bare "${OPT[ws-cdn]}")"
     has_opt vmess-tls && cfg_onoff VMESS_TLS "${OPT[vmess-tls]}"
     has_opt vmess-path && cfg_set VMESS_PATH "${OPT[vmess-path]}"
-    has_opt vmess-host && cfg_or_unset VMESS_HOST "${OPT[vmess-host]}"
-    has_opt vmess-cdn && cfg_or_unset VMESS_CDN_ADDR "${OPT[vmess-cdn]}"
+    has_opt vmess-host && cfg_or_unset VMESS_HOST "$(host_bare "${OPT[vmess-host]}")"
+    has_opt vmess-cdn && cfg_or_unset VMESS_CDN_ADDR "$(host_bare "${OPT[vmess-cdn]}")"
     has_opt argo && cfg_set ARGO_MODE "${OPT[argo]}"
     has_opt argo-token && cfg_or_unset ARGO_TOKEN "${OPT[argo-token]}"
     has_opt argo-domain && cfg_or_unset ARGO_DOMAIN "${OPT[argo-domain],,}"
-    has_opt argo-cdn && cfg_or_unset ARGO_CDN_ADDR "${OPT[argo-cdn]}"
-    has_opt host && { if [[ ${OPT[host]} == auto ]]; then cfg_unset PUBLIC_HOST; else cfg_set PUBLIC_HOST "${OPT[host]}"; fi; }
+    has_opt argo-cdn && cfg_or_unset ARGO_CDN_ADDR "$(host_bare "${OPT[argo-cdn]}")"
+    has_opt host && { if [[ ${OPT[host]} == auto ]]; then cfg_unset PUBLIC_HOST; else cfg_set PUBLIC_HOST "$(link_host_norm "${OPT[host]}")"; fi; }
     has_opt nat-range && cfg_or_unset NAT_RANGE "${OPT[nat-range]}"
     has_opt reverse-proxy && cfg_onoff REVERSE_PROXY "${OPT[reverse-proxy]}"
     has_opt proxy-port && cfg_set PROXY_PORT "${OPT[proxy-port]}"
@@ -313,7 +323,7 @@ settings_apply_extras() {
             [[ -n $url ]] || continue
             prefix=''
             if [[ $url =~ ^([A-Za-z0-9_-]+)=(https?://.*)$ ]]; then prefix=${BASH_REMATCH[1]}; url=${BASH_REMATCH[2]}; fi
-            grep -q "^$(merge_base "$url") " "$(merge_file)" 2>/dev/null && continue
+            awk -v b="$(merge_base "$url")" '$1 == b {f = 1} END {exit !f}' "$(merge_file)" 2>/dev/null && continue
             merge_add "$url" ${prefix:+--prefix "$prefix"}
         done <<<"${OPT[merge]}"
     fi

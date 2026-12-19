@@ -22,7 +22,7 @@ mkdir -p "$TB_BIN"
 if [[ -n $SB_BIN ]]; then ln -s "$SB_BIN" "$TB_SB"; fi
 
 pass=0 fail=0
-check() { if "$@"; then pass=$((pass + 1)); else echo "FAIL: $*"; fail=$((fail + 1)); fi; }
+check() { if "$@"; then pass=$((pass + 1)); else echo "FAIL: $*" >&2; fail=$((fail + 1)); fi; }
 
 # --- synthetic state ---
 HAS_IPV6=1; MEM_MB=512; INIT_SYS=systemd
@@ -229,6 +229,8 @@ check jq -e '(.route.rules | map(.outbound) | index("warp")) < (.route.rules | m
 [[ -x $TB_SB ]] && check "$TB_SB" check -c "$TB_SB_CONF"
 cfg_set WARP_ENABLED 0
 
+# the merge and Telegram checks need python3 for local HTTP servers
+if have python3; then
 # merged subscription from another server (served locally)
 REMOTE=$WORK/remote; mkdir -p "$REMOTE/tok"
 sed 's/Test-Node/Far/g' "$(sub_dir)/links.txt" >"$REMOTE/tok/links.txt"
@@ -255,6 +257,28 @@ check [ "$(grep -c '://' "$(sub_dir "$atok")/links.txt")" -eq $(( nlocal - 1 )) 
 merge_remove 1 >/dev/null
 check [ "$(grep -c '://' "$(sub_dir)/links.txt")" -eq "$nlocal" ]
 
+# hostile remote: junk lines, YAML anchors and top-level keys, odd outbound types and tags
+mkdir -p "$REMOTE/evil"
+{ head -n1 "$REMOTE/tok/links.txt"; printf 'javascript:alert(1)\nnot a link\r\nvless://x@1.2.3.4:443 with space\n'; } >"$REMOTE/evil/links.txt"
+jq '.outbounds += [{type:"direct", tag:"Evil-Direct"}, {type:"socks", tag:"Evil-Socks", server:"127.0.0.1", server_port:1}]
+    | (.outbounds[] | select(.tag == "Far-Reality")) |= (.tag = "Far\"Re\nal" | .detour = "x" | .domain_resolver = "nope")' \
+    "$REMOTE/tok/singbox.json" >"$REMOTE/evil/singbox.json"
+{ echo 'proxies:'; echo '  - name: "Ev\il"'; echo '    type: ss'; echo '    server: &a 1.2.3.4'; echo 'rules: [MATCH,DIRECT]'; } >"$REMOTE/evil/clash.yaml"
+merge_add "http://127.0.0.1:$mport/evil/links.txt" --prefix 'X"Y' >/dev/null
+d=$(sub_dir)
+check [ "$(grep -c '://' "$d/links.txt")" -eq $(( nlocal + 1 )) ]
+check fails grep -q 'javascript:\|not a link\|with space' "$d/links.txt"
+check jq -e '[.outbounds[] | select(.tag | test("Evil"))] | length == 0' "$d/singbox.json" >/dev/null
+check jq -e '[.outbounds[] | select(.tag == "XY-FarReal")] | length == 1 and (.[0] | has("detour") or has("domain_resolver") | not)' "$d/singbox.json" >/dev/null
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$d/singbox.json"
+check fails grep -q 'Ev\\il\|&a\|MATCH,DIRECT' "$d/clash.yaml"
+if python3 -c 'import yaml' 2>/dev/null; then
+    check python3 -c 'import sys,yaml; c=yaml.safe_load(open(sys.argv[1])); assert "rules" in c and all("Ev" not in p["name"] for p in c["proxies"])' "$d/clash.yaml"
+fi
+merge_remove 1 >/dev/null
+check [ "$(grep -c '://' "$(sub_dir)/links.txt")" -eq "$nlocal" ]
+check fails merge_add "http://127.0.0.1:$mport/a b/links.txt"
+
 # Telegram notification against a local mock API that records the request
 kill "$srv" 2>/dev/null || true
 tport=$((mport + 1))
@@ -279,6 +303,7 @@ cfg_set TG_EVENTS down
 check notify_event quota "not sent"
 check grep -q 'default' <(report_text)
 cfg_unset TG_TOKEN
+fi
 
 # snapshots: create, list, restore brings back an earlier users.json
 mkdir -p "$TB_DIR/script"; echo v1 >"$TB_DIR/script/marker"

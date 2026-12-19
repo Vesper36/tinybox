@@ -64,4 +64,4 @@ tinybox sub-allow 203.0.113.0/24,198.51.100.7   # 只允许这些 IPv4 网段获
 tinybox sub-allow off
 ```
 
-仅在 busybox 订阅服务（无域名模式）下生效。适合固定 IP 的家庭网络或中转机拉取订阅。
+busybox 订阅服务（无域名）与 Caddy（配置域名后）都会生效，按连接的源地址判断（不信任 `X-Forwarded-For` 等转发头）。适合固定 IP 的家庭网络或中转机拉取订阅。

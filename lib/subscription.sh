@@ -72,7 +72,13 @@ all_links() { local p; for p in $(proto_list_served); do node_link "$p"; done; }
 owner_links() { all_links; merge_links; }
 
 # ---------- mihomo / Clash Meta ----------
-yq_str() { printf '"%s"' "${1//\"/\\\"}"; }
+# YAML double-quoted scalar: backslashes and quotes escaped, control characters dropped
+yq_str() {
+    local s=${1//[[:cntrl:]]/}
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    printf '"%s"' "$s"
+}
 
 clash_proxy() { # PROTO
     local p=$1 name server sni ins
@@ -381,7 +387,7 @@ busybox_httpd_ok() {
 
 caddy_install() {
     [[ -x $TB_BIN/caddy ]] && return 0
-    local tag ver asset url tmp digest
+    local tag ver asset url tmp
     tag=$(latest_release caddyserver/caddy) || die "cannot resolve Caddy version"
     ver=${tag#v}
     asset="caddy_${ver}_linux_${ARCH}.tar.gz"
@@ -389,12 +395,7 @@ caddy_install() {
     info "$(t downloading) $asset"
     tmp=$(mktemp -d)
     fetch "$url" "$tmp/$asset" || die "$(t download_fail) $url"
-    digest=$(release_digest caddyserver/caddy "$tag" "$asset")
-    if [[ -n $digest ]]; then
-        [[ $(sha256_of "$tmp/$asset") == "$digest" ]] || die "$(t checksum_bad) ($asset)"
-    else
-        warn "$(t checksum_skip)"
-    fi
+    verify_asset "$tmp/$asset" caddyserver/caddy "$tag" "$asset"
     tar -xzf "$tmp/$asset" -C "$tmp" caddy || die "extract failed"
     install -m 755 "$tmp/caddy" "$TB_BIN/caddy"
     rm -rf "$tmp"
@@ -428,6 +429,13 @@ caddy_rp_routes() {
     return 0
 }
 
+# subscription allow-list (the connection's own address; forwarded headers are not trusted)
+caddy_allow() {
+    [[ -n ${SUB_ALLOW:-} ]] || return 0
+    printf '\t@tbdeny {\n\t\tpath_regexp ^/[0-9a-f]{32}(/|$)\n\t\tnot remote_ip %s 127.0.0.1/32\n\t}\n\trespond @tbdeny 404\n' \
+        "${SUB_ALLOW//,/ }"
+}
+
 caddy_render() {
     local site tlsline='' redirect=''
     if cert_ready; then
@@ -452,7 +460,7 @@ caddy_render() {
     fi
     render_template "$TB_HOME/templates/Caddyfile" "SITE=$site" "ROOT=$TB_SUB_DIR/www" \
         "STORAGE=$TB_DIR/caddy-data" "TLS=$tlsline" "REDIRECT=$redirect" \
-        "PROXY=$(caddy_rp_routes)" "NAMES=$(caddy_name_headers)" \
+        "PROXY=$(caddy_rp_routes)" "ALLOW=$(caddy_allow)" "NAMES=$(caddy_name_headers)" \
         "AUTOHTTPS=$([[ ${CERT_METHOD:-} == caddy && -n ${DOMAIN:-} ]] && echo '' || echo 'auto_https disable_redirects')"
 }
 
@@ -488,11 +496,12 @@ sub_server_setup() {
         exec="$TB_BIN/caddy run --config $TB_DIR/Caddyfile --adapter caddyfile"
     fi
     cfg_set SUB_BACKEND "$be"
-    svc_write "$SVC_SUB" "TinyBox subscription server" "$exec" "" ""
+    svc_write "$SVC_SUB" "TinyBox subscription server" "$exec" "" "" "" CAP_NET_BIND_SERVICE "$(svc_sub_harden "$be")"
     if [[ $INIT_SYS == systemd && $be == caddy ]]; then
-        mkdir -p "/etc/systemd/system/${SVC_SUB}.service.d"
+        mkdir -p "/etc/systemd/system/${SVC_SUB}.service.d" "$TB_DIR/caddy-data"
         printf '[Service]\nEnvironment=XDG_DATA_HOME=%s/caddy-data XDG_CONFIG_HOME=%s/caddy-data HOME=%s\n' \
             "$TB_DIR" "$TB_DIR" "$TB_DIR" >"/etc/systemd/system/${SVC_SUB}.service.d/env.conf"
+        chmod 755 "/etc/systemd/system/${SVC_SUB}.service.d"; chmod 644 "/etc/systemd/system/${SVC_SUB}.service.d/env.conf"
         systemctl daemon-reload
     elif [[ $INIT_SYS == systemd ]]; then
         rm -rf "/etc/systemd/system/${SVC_SUB}.service.d"; systemctl daemon-reload
@@ -521,7 +530,7 @@ rotate_token() {
 }
 
 show_qr() { # TEXT
-    if have qrencode; then qrencode -t ANSIUTF8 -m 1 "$1"; else info "$(t no_qrencode)"; fi
+    if have qrencode; then printf '%s' "$1" | qrencode -t ANSIUTF8 -m 1; else info "$(t no_qrencode)"; fi
 }
 
 # subscription URLs of the current credentials (owner, or a user inside user_env)

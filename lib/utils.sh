@@ -14,6 +14,8 @@ export C_RED C_GREEN C_YELLOW C_BLUE C_CYAN C_BOLD C_DIM C_RESET
 # ---------- logging ----------
 log() {
     local ts
+    # the log can hold remote subscription URLs: owner-only, created that way
+    [[ -e $TB_LOG ]] || { ( umask 077; : >>"$TB_LOG" ) 2>/dev/null || true; }
     ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')
     { printf '%s [%s] %s\n' "$ts" "${1:-INFO}" "${*:2}" >>"$TB_LOG"; } 2>/dev/null || true
 }
@@ -27,6 +29,31 @@ title() { printf '\n%s%s== %s ==%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; }
 hr()    { printf '%s%s%s\n' "$C_DIM" "------------------------------------------------------------" "$C_RESET"; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# jq with --arg / --argjson values handed over in the environment instead of argv: the command line of
+# every process is world-readable (ps), the environment of a root process is not. The values are bound
+# to the same names in front of the filter, so call sites keep the usual jq syntax.
+jq() {
+    case " $* " in *" --arg "*|*" --argjson "*) ;; *) command jq "$@"; return ;; esac
+    local opts=() files=() pre='' prog='' file='' have_prog=0
+    local -a envs=()
+    while (( $# )); do
+        case $1 in
+            --arg) envs+=("TBJ_$2" "$3"); pre+="env.TBJ_$2 as \$$2 | "; shift 3 ;;
+            --argjson) envs+=("TBJ_$2" "$3"); pre+="(env.TBJ_$2 | fromjson) as \$$2 | "; shift 3 ;;
+            -f|--from-file) file=$2; shift 2 ;;
+            -*) opts+=("$1"); shift ;;
+            *) if [[ -z $file && $have_prog == 0 ]]; then prog=$1; have_prog=1; else files+=("$1"); fi; shift ;;
+        esac
+    done
+    [[ -n $file ]] && prog=$(<"$file")
+    (
+        while (( ${#envs[@]} )); do export "${envs[0]}=${envs[1]}"; envs=("${envs[@]:2}"); done
+        command jq ${opts[@]+"${opts[@]}"} "$pre(
+$prog
+)" ${files[@]+"${files[@]}"}
+    )
+}
 
 require_root() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die "$(t need_root)"
@@ -75,9 +102,47 @@ cfg_load() {
     fi
 }
 
+# cfg_valid KEY VALUE -> 0 when VALUE is acceptable for KEY. Every value that reaches a link, a
+# YAML / JSON file, the Caddyfile, a service file or a command line passes through here.
+RE_HOST='^[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?)*$'
+RE_IP6='^\[?[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]?$'
+RE_PATH='^/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$'
+is_host() { [[ $1 =~ $RE_HOST || $1 =~ $RE_IP6 ]] && (( ${#1} <= 253 )); }
+is_cidr4() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]]; }
+cfg_valid() {
+    local k=$1 v=$2 x
+    # control characters (newlines in particular) would break the KEY='value' store and every output format
+    [[ $v != *[[:cntrl:]]* ]] || return 1
+    [[ -z $v ]] && return 0
+    case $k in
+        DOMAIN|ARGO_DOMAIN|ARGO_HOST|REALITY_SNI|SELF_SNI|SELF_SNI_DONE) [[ $v =~ $RE_HOST ]] ;;
+        PUBLIC_HOST|WS_CDN_ADDR|VMESS_CDN_ADDR|ARGO_CDN_ADDR|VMESS_HOST) is_host "$v" ;;
+        PUBLIC_V4) [[ $v =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ;;
+        PUBLIC_V6) [[ $v =~ ^[0-9A-Fa-f:]+$ ]] ;;
+        WS_PATH|VMESS_PATH|ARGO_PATH) [[ $v =~ $RE_PATH ]] ;;
+        SS_METHOD) [[ $v =~ ^2022-blake3-(aes-128-gcm|aes-256-gcm|chacha20-poly1305)$ ]] ;;
+        *_PORT) is_port "$v" ;;
+        NAT_RANGE|HY2_HOP) [[ $v =~ ^[0-9]{1,5}-[0-9]{1,5}$ ]] ;;
+        SUB_ALLOW) for x in ${v//,/ }; do is_cidr4 "$x" || return 1; done ;;
+        SUB_TOKEN) [[ $v =~ ^[0-9a-f]{32}$ ]] ;;
+        UUID) [[ $v =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ;;
+        ACME_EMAIL) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] ;;
+        CF_TOKEN|CF_ACCOUNT_ID) [[ $v =~ ^[A-Za-z0-9_-]+$ ]] ;;
+        ARGO_TOKEN) [[ $v =~ ^[A-Za-z0-9+/=_-]+$ ]] ;;
+        TG_TOKEN) [[ $v =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] ;;
+        TG_CHAT) [[ $v =~ ^(-?[0-9]+|@[A-Za-z0-9_]{4,64})$ ]] ;;
+        SERVER_DNS|UNLOCK_DNS) [[ $v =~ ^(local|system|((https|tls|udp|tcp)://)?[][A-Za-z0-9.:_-]+(/[A-Za-z0-9._~/-]*)?)$ ]] ;;
+        WARP_SERVICES|UNLOCK_SERVICES|TG_EVENTS) [[ $v =~ ^[a-z0-9_,+-]+$ ]] ;;
+        WARP_DOMAINS) [[ $v =~ ^[A-Za-z0-9.,_-]+$ ]] ;;
+        DOMAIN_CERT|DOMAIN_KEY) [[ $v =~ ^/[A-Za-z0-9._/@+-]+$ && $v != *..* ]] ;;
+        *) return 0 ;;
+    esac
+}
+
 cfg_set() {
     local key=$1 val=${2-} tmp esc
     [[ $key =~ ^[A-Z][A-Z0-9_]*$ ]] || die "bad config key: $key"
+    cfg_valid "$key" "$val" || die "$(t bad_value "$key" "$(printf '%s' "$val" | tr -d '[:cntrl:]' | cut -c1-80)")"
     mkdir -p "$(dirname "$TB_CONF")"
     touch "$TB_CONF"; chmod 600 "$TB_CONF"
     esc=${val//\'/\'\\\'\'}
@@ -87,6 +152,11 @@ cfg_set() {
     chmod 600 "$tmp"; mv -f "$tmp" "$TB_CONF"
     printf -v "$key" '%s' "$val"
     [[ " $CFG_KEYS " == *" $key "* ]] || CFG_KEYS+=" $key"
+}
+
+# cfg_try KEY VALUE: like cfg_set, but a bad value only warns (interactive menus keep running)
+cfg_try() {
+    if cfg_valid "$1" "${2-}"; then cfg_set "$1" "${2-}"; else warn "$(t bad_value "$1" "$(printf '%s' "${2-}" | tr -d '[:cntrl:]' | cut -c1-80)")"; return 1; fi
 }
 
 cfg_get() {
@@ -102,6 +172,23 @@ cfg_unset() {
     grep -v "^${key}=" "$TB_CONF" >"$tmp" || true
     chmod 600 "$tmp"; mv -f "$tmp" "$TB_CONF"
     unset "$key"
+}
+
+# ---------- lock ----------
+# commands that change the system run one at a time (the 5-minute timer skips a run instead of waiting);
+# child processes started under the lock (update, certificate hooks) inherit it
+tb_lock() { # [nowait]
+    [[ ${TB_LOCK_HELD:-0} == 1 ]] && return 0
+    have flock || return 0
+    mkdir -p "$TB_DIR" 2>/dev/null || return 0
+    exec 8>>"$TB_DIR/.lock" || return 0
+    if ! flock -n 8; then
+        [[ ${1:-} == nowait ]] && return 1
+        info "$(t lock_wait)"
+        flock -w 300 8 || die "$(t lock_busy)"
+    fi
+    TB_LOCK_HELD=1
+    export TB_LOCK_HELD
 }
 
 # ---------- random / encoding ----------
@@ -145,12 +232,16 @@ urlencode() {
     printf '%s' "$out"
 }
 
-# Node names: keep letters/digits/CJK, drop characters that break URIs or YAML.
+# Node names: keep letters/digits/CJK, drop control characters and characters that break URIs or YAML.
+# The 48-character limit counts characters, not bytes, whatever the locale (jq slices code points),
+# so a name never changes between an interactive shell and the timer.
 sanitize_name() {
-    local s=$1
+    local s=$1 LC_ALL=C
+    s=${s//[[:cntrl:]]/}
     s=${s//[\"\'\\\`#,:\{\}\[\]\&\|\<\>\$\;]/}
     s=${s// /-}
-    printf '%s' "${s:0:48}"
+    if (( ${#s} > 48 )); then s=$(printf '%s' "$s" | jq -Rrj '.[0:48]' 2>/dev/null || printf '%s' "${s:0:48}"); fi
+    printf '%s' "$s"
 }
 
 is_port() { [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
@@ -195,10 +286,12 @@ port_taken_by_config() {
 
 # ---------- downloads ----------
 fetch() { # URL [OUT]
-    local url=$1 out=${2:-}
+    local url=$1 out=${2:-} tls=()
+    # an HTTPS download never follows a redirect to plain HTTP or another scheme
+    [[ $url == https://* ]] && tls=(--proto '=https' --proto-redir '=https')
     if have curl; then
-        if [[ -n $out ]]; then curl -fsSL --retry 2 --connect-timeout 10 -m 300 -o "$out" "$url"
-        else curl -fsSL --retry 2 --connect-timeout 10 -m 60 "$url"; fi
+        if [[ -n $out ]]; then curl -fsSL ${tls[@]+"${tls[@]}"} --retry 2 --connect-timeout 10 -m 300 -o "$out" "$url"
+        else curl -fsSL ${tls[@]+"${tls[@]}"} --retry 2 --connect-timeout 10 -m 60 "$url"; fi
     elif have wget; then
         if [[ -n $out ]]; then wget -q -T 30 -O "$out" "$url"
         else wget -q -T 30 -O - "$url"; fi
@@ -233,6 +326,24 @@ release_digest() {
             | grep -o '[0-9a-f]\{64\}' | head -n1) || true
     fi
     printf '%s' "$d"
+}
+
+# verify_asset FILE OWNER/REPO TAG ASSET: the SHA256 GitHub publishes for a release asset must match.
+# Without a published digest the download is refused unless TB_ALLOW_UNVERIFIED=1.
+verify_asset() {
+    local file=$1 digest
+    digest=$(release_digest "$2" "$3" "$4")
+    if [[ -z $digest ]]; then
+        if [[ ${TB_ALLOW_UNVERIFIED:-0} == 1 ]]; then warn "$(t checksum_skip)"; return 0; fi
+        rm -f "$file"; die "$(t checksum_missing "$4")"
+    fi
+    if [[ $(sha256_of "$file") != "$digest" ]]; then rm -f "$file"; die "$(t checksum_bad) ($4)"; fi
+    ok "$(t checksum_ok) $4 sha256:${digest:0:16}..."
+}
+
+# verify_sha256 FILE HEX NAME: for downloads pinned in this repository
+verify_sha256() {
+    if [[ $(sha256_of "$1") != "$2" ]]; then rm -f "$1"; die "$(t checksum_bad) ($3)"; fi
 }
 
 # ---------- packages ----------

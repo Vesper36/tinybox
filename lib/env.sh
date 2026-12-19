@@ -57,7 +57,7 @@ detect_virt() {
         elif [[ -e /dev/lxd || -d /dev/.lxd-mounts ]]; then VIRT=lxc
         elif [[ -f /.dockerenv ]]; then VIRT=docker
         elif [[ -f /run/.containerenv ]]; then VIRT=podman
-        elif tr '\0' '\n' </proc/1/environ 2>/dev/null | grep -c '^container=' >/dev/null; then
+        elif [[ -r /proc/1/environ ]] && tr '\0' '\n' </proc/1/environ | grep -c '^container=' >/dev/null; then
             VIRT=$(tr '\0' '\n' </proc/1/environ | sed -n 's/^container=//p' | head -n1)
         elif grep -qa 'lxc' /proc/1/cgroup 2>/dev/null; then VIRT=lxc
         elif [[ -r /sys/class/dmi/id/product_name ]]; then
@@ -150,6 +150,10 @@ link_host() {
     elif [[ -n ${PUBLIC_V6:-} ]]; then printf '[%s]' "$PUBLIC_V6"
     else printf '%s' '127.0.0.1'; fi
 }
+
+# a host for links: IPv6 literals in brackets
+link_host_norm() { local h=${1#[}; h=${h%]}; if [[ $h == *:* ]]; then printf '[%s]' "$h"; else printf '%s' "$h"; fi; }
+host_bare() { local h=${1#[}; printf '%s' "${h%]}"; }
 
 # Host for client configs (no brackets)
 plain_host() { link_host | tr -d '[]'; }

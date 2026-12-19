@@ -23,15 +23,26 @@ fw_unrecord() {
 fw_save_iptables() {
     if have netfilter-persistent; then netfilter-persistent save >/dev/null 2>&1 || true
     elif have service && [[ -f /etc/sysconfig/iptables ]]; then service iptables save >/dev/null 2>&1 || true
-    elif [[ -d /etc/iptables ]]; then
+    elif [[ -f /etc/iptables/rules.v4 ]]; then
+        # only where rules are already persisted this way
         iptables-save >/etc/iptables/rules.v4 2>/dev/null || true
-        if have ip6tables-save; then ip6tables-save >/etc/iptables/rules.v6 2>/dev/null || true; fi
+        if have ip6tables-save && [[ -f /etc/iptables/rules.v6 ]]; then ip6tables-save >/etc/iptables/rules.v6 2>/dev/null || true; fi
     fi
+}
+
+# a port the administrator opened before TinyBox: left open on removal, never recorded as ours
+fw_preexisting() { # BACKEND PORT PROTO
+    case $1 in
+        ufw) ufw status 2>/dev/null | grep -Eq "^$2/$3[[:space:]]+ALLOW" ;;
+        firewalld) firewall-cmd --permanent --query-port="$2/$3" >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
 }
 
 fw_open() { # PORT PROTO
     local port=$1 proto=$2 be
     be=$(fw_backend)
+    if [[ " ${FW_OPENED:-} " != *" $port/$proto "* ]] && fw_preexisting "$be" "$port" "$proto"; then return 0; fi
     case $be in
         ufw) ufw allow "${port}/${proto}" comment tinybox >/dev/null 2>&1 || ufw allow "${port}/${proto}" >/dev/null 2>&1 ;;
         firewalld)

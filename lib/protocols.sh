@@ -403,9 +403,20 @@ config_build() {
         inbounds=$(jq -c --argjson i "$ib" '. + [$i]' <<<"$inbounds")
         tags=$(jq -c --arg t "$(jq -r .tag <<<"$ib")" '. + [$t]' <<<"$tags")
     done
-    rules=$(jq -nc --argjson tags "$tags" --argjson u "$(unlock_dns_rules_json)" '[{inbound:$tags, action:"sniff"}] + $u')
+    # with the private-address block on, every domain is resolved before the address rules run, so a name
+    # that points at 127.0.0.1 (localtest.me, *.nip.io, a record of the client's own) is refused like the
+    # address itself; the unlock resolver, when set, answers its domains after that
+    rules=$(jq -nc --argjson tags "$tags" --argjson u "$(unlock_dns_rules_json)" --arg bp "${BLOCK_PRIVATE:-1}" \
+        '[{inbound:$tags, action:"sniff"}] + (if $bp == "1" then [{action:"resolve"}] else [] end) + $u')
     if [[ ${BLOCK_BT:-1} == 1 ]]; then rules=$(jq -c '. + [{protocol:"bittorrent", action:"reject"}]' <<<"$rules"); fi
-    if [[ ${BLOCK_PRIVATE:-1} == 1 ]]; then rules=$(jq -c '. + [{ip_is_private:true, action:"reject"}]' <<<"$rules"); fi
+    if [[ ${BLOCK_PRIVATE:-1} == 1 ]]; then
+        # loopback, RFC 1918, CGNAT, link-local (169.254.169.254 metadata), fc00::/7, fe80::/10, plus the
+        # server's own addresses (they reach services bound to all interfaces through the loopback path)
+        rules=$(jq -c --argjson own "$(server_addrs_json)" '. + [{ip_is_private:true, action:"reject"}]
+            + [{ip_cidr:(["0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "198.18.0.0/15",
+                          "224.0.0.0/3", "::/127", "::ffff:0:0/96", "fc00::/7", "fe80::/10", "ff00::/8"] + $own),
+                action:"reject"}]' <<<"$rules")
+    fi
     local outbounds='[]' endpoints='[]'
     # optional WARP endpoint for selected services
     if [[ ${WARP_ENABLED:-0} == 1 ]] && warp_ready; then
@@ -429,6 +440,16 @@ config_build() {
         [[ -f $TB_SB_CONF.prev ]] && mv -f "$TB_SB_CONF.prev" "$TB_SB_CONF"
         die "$(t config_invalid)"
     fi
+}
+
+# the server's public and interface addresses as /32 and /128 entries
+server_addrs_json() {
+    {
+        [[ -n ${PUBLIC_V4:-} ]] && printf '%s\n' "$PUBLIC_V4"
+        [[ -n ${PUBLIC_V6:-} ]] && printf '%s\n' "$PUBLIC_V6"
+        if have ip; then ip -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1; fi
+    } | grep -E '^[0-9.]+$|^[0-9a-fA-F:]+$' | sort -u \
+      | jq -Rsc 'split("\n") | map(select(length > 0) | if test(":") then . + "/128" else . + "/32" end)'
 }
 
 # rebuild everything derived from state and restart

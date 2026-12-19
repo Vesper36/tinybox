@@ -99,7 +99,7 @@ tinybox merge remove 1
 
 ```bash
 tinybox rotate-token   # 更换管理员订阅路径，旧地址立即失效（用户：tinybox user rotate NAME）
-tinybox sub-allow 203.0.113.0/24   # 只允许指定网段获取订阅（busybox 模式）
+tinybox sub-allow 203.0.113.0/24   # 只允许指定网段获取订阅
 tinybox rename hy2 HK-Fast   # 重命名节点，订阅自动更新
 tinybox host my.ddns.example # 链接中改用 DDNS 地址（auto 恢复为公网 IP）
 ```

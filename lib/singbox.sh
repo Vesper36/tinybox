@@ -19,7 +19,7 @@ sb_latest_version() {
 }
 
 sb_install() { # [force]
-    local force=${1:-0} ver cur asset url tmp digest sum
+    local force=${1:-0} ver cur asset url tmp
     [[ -n $ARCH ]] || die "$(t arch_unsupported "$ARCH_RAW")"
     ver=$(sb_latest_version) || die "$(t sb_ver_fail)"
     cur=$(sb_installed_version || true)
@@ -29,14 +29,7 @@ sb_install() { # [force]
     info "$(t downloading) $asset"
     tmp=$(mktemp -d)
     fetch "$url" "$tmp/$asset" || die "$(t download_fail) $url"
-    digest=$(release_digest "$SB_REPO" "v${ver}" "$asset")
-    if [[ -n $digest ]]; then
-        sum=$(sha256_of "$tmp/$asset")
-        [[ $sum == "$digest" ]] || die "$(t checksum_bad) ($asset)"
-        ok "$(t checksum_ok) sha256:${digest:0:16}..."
-    else
-        warn "$(t checksum_skip)"
-    fi
+    verify_asset "$tmp/$asset" "$SB_REPO" "v${ver}" "$asset"
     tar -xzf "$tmp/$asset" -C "$tmp" || die "extract failed"
     mkdir -p "$TB_BIN"
     install -m 755 "$tmp/sing-box-${ver}-linux-${ARCH}/sing-box" "$TB_SB.new"
@@ -97,15 +90,27 @@ mem_limits() {
 }
 
 # ---------- generic service handling ----------
-svc_write() { # NAME DESCRIPTION EXEC [GOMEMLIMIT] [MEMMAX] [PRE_COMMAND]
+# systemd sandbox of the subscription server: no capability but binding a low port, read-only system,
+# a cap on processes (busybox forks per connection) and memory
+svc_sub_harden() { # BACKEND
+    printf 'ProtectSystem=strict\nPrivateDevices=true\nProtectKernelTunables=true\nProtectKernelModules=true\n'
+    printf 'ProtectControlGroups=true\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\nRestrictSUIDSGID=true\n'
+    printf 'LockPersonality=true\nTasksMax=64\nMemoryMax=160M\n'
+    [[ $1 == caddy ]] && printf 'ReadWritePaths=-%s/caddy-data\n' "$TB_DIR"
+    return 0
+}
+
+svc_write() { # NAME DESCRIPTION EXEC [GOMEMLIMIT] [MEMMAX] [PRE_COMMAND] [CAPS] [EXTRA_SYSTEMD_LINES]
     local name=$1 desc=$2 exec=$3 gml=${4:-} mmax=${5:-} pre=${6:-} env='' memline='' logline='' preline=''
+    local caps=${7:-CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW} harden=${8:-}
     if [[ $INIT_SYS == systemd ]]; then
         [[ -n $gml ]] && env="Environment=GOMEMLIMIT=$gml"
         [[ -n $mmax ]] && memline="MemoryMax=$mmax"
         [[ -n $pre ]] && preline="ExecStartPre=-/bin/sh -c '$pre'"
         render_template "$TB_HOME/templates/service/systemd.service" \
             "DESC=$desc" "EXEC=$exec" "ENV=$env" "MEMMAX=$memline" "WORKDIR=$TB_DIR" "PRE=$preline" \
-            >"/etc/systemd/system/${name}.service"
+            "CAPS=$caps" "HARDEN=$harden" >"/etc/systemd/system/${name}.service"
+        chmod 644 "/etc/systemd/system/${name}.service"
         systemctl daemon-reload
         systemctl enable "$name" >/dev/null 2>&1 || true
     elif [[ $INIT_SYS == openrc ]]; then
@@ -145,9 +150,10 @@ svc_exists() {
     [[ -f /etc/systemd/system/$1.service || -f /etc/init.d/$1 ]]
 }
 
+# services must not inherit the lock descriptor (OpenRC starts daemons as children of this process)
 svc_restart() {
-    if [[ $INIT_SYS == systemd ]]; then systemctl restart "$1"
-    else rc-service "$1" restart >/dev/null; fi
+    if [[ $INIT_SYS == systemd ]]; then systemctl restart "$1" 8>&-
+    else rc-service "$1" restart >/dev/null 8>&-; fi
 }
 
 svc_stop() {
@@ -156,8 +162,8 @@ svc_stop() {
 }
 
 svc_start() {
-    if [[ $INIT_SYS == systemd ]]; then systemctl start "$1"
-    else rc-service "$1" start >/dev/null; fi
+    if [[ $INIT_SYS == systemd ]]; then systemctl start "$1" 8>&-
+    else rc-service "$1" start >/dev/null 8>&-; fi
 }
 
 svc_active() {

@@ -2,6 +2,10 @@
 # TinyBox - domain, certificates (acme.sh HTTP-01 / Cloudflare DNS, or Caddy) and HTTPS subscription.
 
 ACME_HOME() { printf '%s/acme.sh' "$TB_DIR"; }
+# acme.sh is pinned to a release and its archive checksum (acme.sh keeps itself updated afterwards only
+# when its own auto-upgrade is switched on, which TinyBox does not do)
+ACME_VERSION=3.1.8
+ACME_SHA256=86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7
 
 # resolve A/AAAA through DoH so local resolvers do not interfere
 dns_lookup() { # NAME TYPE
@@ -24,9 +28,11 @@ acme_install() {
     [[ -x $home/acme.sh ]] && return 0
     pkg_try socat cron cronie
     local tmp; tmp=$(mktemp -d)
-    fetch https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz "$tmp/acme.tgz" || die "acme.sh download failed"
+    fetch "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_VERSION}.tar.gz" "$tmp/acme.tgz" \
+        || die "acme.sh download failed"
+    verify_sha256 "$tmp/acme.tgz" "$ACME_SHA256" "acme.sh ${ACME_VERSION}"
     tar -xzf "$tmp/acme.tgz" -C "$tmp"
-    (cd "$tmp/acme.sh-master" && ./acme.sh --install --home "$home" --config-home "$home/data" >/dev/null 2>&1) \
+    (cd "$tmp/acme.sh-${ACME_VERSION}" && ./acme.sh --install --home "$home" --config-home "$home/data" >/dev/null 2>&1) \
         || die "acme.sh install failed"
     rm -rf "$tmp"
     "$home/acme.sh" --set-default-ca --server letsencrypt --config-home "$home/data" >/dev/null 2>&1 || true
@@ -177,11 +183,11 @@ domain_menu() {
                 printf '  1) %s\n  2) %s\n  3) %s\n' "$(t cm_http)" "$(t cm_cf)" "$(t cm_caddy)"
                 case $(ask "$(t choose)" 1) in
                     2) m=cloudflare
-                       cfg_set CF_TOKEN "$(ask "Cloudflare API Token (Zone.DNS:Edit)" "${CF_TOKEN:-}")" ;;
+                       cfg_try CF_TOKEN "$(ask "Cloudflare API Token (Zone.DNS:Edit)" "${CF_TOKEN:-}")" || continue ;;
                     3) m=caddy ;;
                     *) m=http ;;
                 esac
-                cfg_set ACME_EMAIL "$(ask "$(t ask_email)" "${ACME_EMAIL:-}")"
+                cfg_try ACME_EMAIL "$(ask "$(t ask_email)" "${ACME_EMAIL:-}")" || continue
                 domain_setup "$d" "$m" || true; pause ;;
             2) if [[ -n ${DOMAIN:-} ]]; then
                    if domain_check_dns "$DOMAIN"; then ok "$(t dns_ok)"
@@ -190,7 +196,7 @@ domain_menu() {
                pause ;;
             3) [[ -n ${DOMAIN:-} ]] && domain_toggle_redirect; pause ;;
             4) if [[ -n ${DOMAIN:-} && ${CERT_READY:-0} == 1 ]]; then proto_add ws; apply_all; show_nodes; else warn "$(t ws_needs_domain)"; fi; pause ;;
-            5) cfg_set WS_CDN_ADDR "$(ask "$(t ask_cdn_addr)" "${WS_CDN_ADDR:-${DOMAIN:-}}")"; sub_generate; pause ;;
+            5) cfg_try WS_CDN_ADDR "$(host_bare "$(ask "$(t ask_cdn_addr)" "${WS_CDN_ADDR:-${DOMAIN:-}}")")" && sub_generate; pause ;;
             6) if [[ ${CERT_METHOD:-} == http || ${CERT_METHOD:-} == cloudflare ]]; then
                    "$(ACME_HOME)/acme.sh" --renew -d "$DOMAIN" --ecc --force --config-home "$(ACME_HOME)/data" || true
                fi

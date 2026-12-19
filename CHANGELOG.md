@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-19
+
+Security and bug-fix release. Details: [docs/security-audit.md](docs/security-audit.md).
+
+### Security
+- Domain names that resolve to loopback or private addresses (for example `localtest.me`,
+  `127.0.0.1.nip.io`) no longer bypass the private-address block: destinations are resolved before the
+  routing rules, and loopback, link-local (including `169.254.169.254`), CGNAT, multicast and the server's
+  own addresses are rejected as well.
+- Merged remote subscriptions are treated as untrusted: size and node limits, HTTP(S) only, known outbound
+  types only, YAML anchors / tags / block scalars refused, risky sing-box fields removed, names cleaned.
+- Configuration values are validated per key before they are saved; control characters are refused.
+- Checksums fail closed (`TB_ALLOW_UNVERIFIED=1` to override); acme.sh pinned to 3.1.8 and static jq to
+  1.7.1 with SHA256 checksums; HTTPS downloads refuse redirects to other schemes.
+- `tinybox update` and `install.sh` use the latest release tag by default; `tinybox update` verifies every
+  file against the release commit's tree before installing.
+- Files are created owner-only (umask 077); the log and existing backups become mode 600; jq arguments no
+  longer appear in the process list.
+- The subscription allow-list also applies under Caddy; the subscription service runs in a systemd
+  sandbox with a single capability.
+- Uninstall refuses a directory that is not a TinyBox directory; restores accept only TinyBox archives.
+
+### Fixed
+- A global lock keeps the timer and manual commands from changing the configuration at the same time
+  (OpenRC services do not inherit the lock).
+- Long UTF-8 node names are truncated by characters in every locale.
+- Systems with jq 1.6 use the static jq 1.7.1 (much faster start-up).
+- Firewall rules opened before TinyBox are left in place on removal; iptables rules are saved only where
+  they are already persisted.
+- `install.sh` explains what to check when the package manager cannot install curl / tar / gzip.
+
+### Upgrade notes
+- `tinybox update` from 1.2.0 keeps all credentials, ports, node names and subscription URLs; links and
+  subscription content stay identical. `tinybox update [--force]` now reports when the installed version
+  is already the latest release.
+
 ## [1.2.0] - 2026-12-19
 
 ### Added
@@ -109,6 +145,7 @@ All notable changes to this project are documented here. The format follows
 - Firewall integration for ufw, firewalld and iptables; backup / restore; clean uninstall.
 - Offline render test (`tests/render_test.sh`) and ShellCheck CI.
 
+[1.2.1]: https://github.com/Vesper36/tinybox/releases/tag/v1.2.1
 [1.2.0]: https://github.com/Vesper36/tinybox/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Vesper36/tinybox/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Vesper36/tinybox/releases/tag/v1.0.0

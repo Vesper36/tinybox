@@ -180,7 +180,7 @@ warp_temp_proxy() {
         '{log: {disabled: true}, inbounds: [{type: "mixed", listen: "127.0.0.1", listen_port: $port}],
           endpoints: [$ep], route: {final: "warp", default_domain_resolver: "local"},
           dns: {servers: [{type: "local", tag: "local"}]}}' >"$cfg"
-    "$TB_SB" run -c "$cfg" >/dev/null 2>&1 &
+    "$TB_SB" run -c "$cfg" >/dev/null 2>&1 8>&- &
     pid=$!
     # never leave the helper running, even when the check is interrupted
     # shellcheck disable=SC2064
@@ -255,15 +255,14 @@ menu_tools() {
     done
 }
 
-# restrict the subscription server to client networks (busybox httpd only)
+# restrict the subscription URLs to client networks (busybox httpd and Caddy; IPv4 networks)
 cmd_sub_allow() { # CIDR,CIDR | off
     local v=${1:-}
     if [[ -z $v || $v == off ]]; then cfg_unset SUB_ALLOW
     else
         local c
-        for c in ${v//,/ }; do [[ $c =~ ^[0-9.]+(/[0-9]+)?$ ]] || die "$(t bad_cidr "$c")"; done
+        for c in ${v//,/ }; do is_cidr4 "$c" || die "$(t bad_cidr "$c")"; done
         cfg_set SUB_ALLOW "$v"
-        [[ ${SUB_BACKEND:-} == busybox ]] || warn "$(t sub_allow_busybox)"
     fi
     sub_server_setup
     ok "$(t saved)"

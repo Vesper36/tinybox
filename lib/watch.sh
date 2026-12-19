@@ -15,6 +15,7 @@ tick_install() {
     if [[ $INIT_SYS == systemd ]]; then
         render_template "$TB_HOME/templates/service/tick.service" "CMD=$TB_CMD" >"/etc/systemd/system/${SVC_TICK}.service"
         cp -f "$TB_HOME/templates/service/tick.timer" "/etc/systemd/system/${SVC_TICK}.timer"
+        chmod 644 "/etc/systemd/system/${SVC_TICK}.service" "/etc/systemd/system/${SVC_TICK}.timer"
         systemctl daemon-reload
         systemctl enable --now "${SVC_TICK}.timer" >/dev/null 2>&1 || warn "timer: systemctl enable failed"
     else
@@ -43,9 +44,11 @@ tg_api() { printf '%s' "${TB_TG_API:-https://api.telegram.org}"; }
 
 tg_send() { # TEXT
     [[ -n ${TG_TOKEN:-} && -n ${TG_CHAT:-} ]] || return 1
-    curl -fsS -m 15 -o /dev/null -X POST "$(tg_api)/bot${TG_TOKEN}/sendMessage" \
-        --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" \
-        --data-urlencode "disable_web_page_preview=true" 2>/dev/null
+    # the bot token is part of the URL: hand it to curl on stdin so it never shows in the process list
+    printf 'url = "%s/bot%s/sendMessage"\n' "$(tg_api)" "$TG_TOKEN" \
+        | curl -fsS -m 15 -o /dev/null -X POST -K - \
+            --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" \
+            --data-urlencode "disable_web_page_preview=true" 2>/dev/null
 }
 
 notify_event() { # EVENT TEXT
@@ -189,12 +192,9 @@ report_check() {
 
 # the 5-minute job
 cmd_tick() {
-    local lock=$TB_DIR/.tick.lock changed=0 now last
+    local changed=0 now last
     [[ -f $TB_CONF && -n ${PROTOCOLS:-} ]] || return 0
-    if have flock; then
-        exec 9>"$lock"
-        flock -n 9 || return 0
-    fi
+    rm -f "$TB_DIR/.tick.lock"
     stats_collect || true
     if users_enforce; then changed=1; fi
     now=$(date +%s); last=$(state_get merge_at)

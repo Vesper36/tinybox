@@ -15,14 +15,27 @@ deps_install() {
     esac
     have curl || die "curl is required"
     have openssl || die "openssl is required"
-    have jq || jq_static_install
+    # jq 1.6 (Debian 11, Ubuntu 20.04 / 22.04) starts about ten times slower than 1.7 and TinyBox calls it
+    # often: use the pinned static 1.7.1 there
+    if ! have jq; then jq_static_install
+    elif [[ $(jq --version 2>/dev/null) =~ ^jq-1\.[0-6]([^0-9]|$) ]]; then ( jq_static_install ) || warn "jq 1.7.1 download failed; using the system jq"; fi
 }
 
+# jq 1.7.1 static builds, SHA256 from the release's sha256sum.txt
 jq_static_install() {
-    local a
-    case $ARCH in amd64) a=amd64 ;; arm64) a=arm64 ;; armv7|armv6) a=armhf ;; s390x) a=s390x ;; 386) a=i386 ;; *) die "jq is required" ;; esac
+    local a sum
+    case $ARCH in
+        amd64) a=amd64 sum=5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5 ;;
+        arm64) a=arm64 sum=4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5 ;;
+        armv7|armv6) a=armhf sum=46d18f115cca638efed22b90342d52a84a25ab1bef570551d3a16f7eb065c298 ;;
+        s390x) a=s390x sum=868b7c3ca74224a02ddb613261ddfc2e43b12daaedd5eb58373dbdc7f2c5f924 ;;
+        386) a=i386 sum=bc473fd4b385789e9ce3d02a4c8df74dc988a34b20fe4e1a80da997eb360b599 ;;
+        *) die "jq is required" ;;
+    esac
     mkdir -p "$TB_BIN"
-    fetch "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${a}" "$TB_BIN/jq" || die "jq download failed"
+    fetch "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${a}" "$TB_BIN/jq.new" || die "jq download failed"
+    verify_sha256 "$TB_BIN/jq.new" "$sum" "jq-linux-${a}"
+    mv -f "$TB_BIN/jq.new" "$TB_BIN/jq"
     chmod 755 "$TB_BIN/jq"
     "$TB_BIN/jq" --version >/dev/null || die "jq is required"
 }
@@ -269,8 +282,10 @@ cmd_backup() {
     local out=${1:-/root/tinybox-backup-$(date +%Y%m%d-%H%M%S).tar.gz}
     local extra=() f
     for f in users.json stats.json merge.list; do [[ -f $TB_DIR/$f ]] && extra+=("./$f"); done
-    tar -czf "$out" -C "$TB_DIR" --exclude=./bin --exclude=./script --exclude=./acme.sh --exclude=./www \
-        ./tinybox.conf ./cert ./config.json ${extra[@]+"${extra[@]}"} 2>/dev/null || tar -czf "$out" -C "$TB_DIR" ./tinybox.conf ./cert
+    # created owner-only from the start: the archive holds every key and password
+    ( umask 077
+      tar -czf "$out" -C "$TB_DIR" --exclude=./bin --exclude=./script --exclude=./acme.sh --exclude=./www \
+          ./tinybox.conf ./cert ./config.json ${extra[@]+"${extra[@]}"} 2>/dev/null || tar -czf "$out" -C "$TB_DIR" ./tinybox.conf ./cert )
     chmod 600 "$out"
     ok "$(t backup_done "$out")"
 }
@@ -279,6 +294,7 @@ cmd_restore() {
     local f=${1:-}
     [[ -f $f ]] || die "$(t file_not_found "$f")"
     tar -tzf "$f" | grep -c 'tinybox.conf' >/dev/null || die "$(t bad_backup)"
+    archive_safe "$f" || die "$(t bad_backup)"
     confirm "$(t confirm_restore)" n || return 0
     cp -a "$TB_CONF" "$TB_CONF.before-restore" 2>/dev/null || true
     tar -xzf "$f" -C "$TB_DIR"
@@ -288,6 +304,12 @@ cmd_restore() {
     sub_server_setup
     tick_install
     ok "$(t restore_done)"
+}
+
+# archive_safe FILE: a backup or snapshot only holds TinyBox state files (no absolute paths, no "..")
+archive_safe() {
+    local re='^(\./)?(tinybox\.conf|config\.json|users\.json|stats\.json|merge\.list|nft\.conf|cert|script)(/[A-Za-z0-9._@+-]+)*/?$'
+    ! tar -tzf "$1" 2>/dev/null | grep -Ev "$re" | grep -q . && ! tar -tzf "$1" 2>/dev/null | grep -q '\.\.'
 }
 
 # ---------- snapshots ----------
@@ -334,6 +356,7 @@ snapshot_restore() { # N|NAME
     local f
     f=$(snapshot_path "${1:-1}")
     [[ -n $f && -f $f ]] || die "$(t snap_not_found "${1:-1}")"
+    archive_safe "$f" || die "$(t snap_bad)"
     rm -rf "$TB_DIR/script.rollback"
     [[ -d $TB_DIR/script ]] && mv "$TB_DIR/script" "$TB_DIR/script.rollback"
     if ! tar -xzf "$f" -C "$TB_DIR"; then
@@ -370,22 +393,61 @@ menu_snapshot() {
 }
 
 # ---------- self update ----------
-# Downloads the scripts, snapshots the current state, installs, then lets the new version rebuild
-# the configuration. When the rebuild, the config check or the service start fails, everything
-# returns to the snapshot.
-cmd_self_update() {
+# Updates to the latest release (or TB_REF, a branch or tag). The archive is fetched by commit and every
+# file is checked against that commit's tree as GitHub reports it (git blob SHA-1), so what runs is
+# exactly what the release tag points to. Then the current state is snapshotted, the scripts are
+# installed and the new version rebuilds the configuration; on any failure everything returns to the
+# snapshot.
+gh_api() { fetch "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/$1" 2>/dev/null; }
+
+git_blob_sha() { # FILE -> SHA-1 of the git blob object
+    { printf 'blob %d\0' "$(wc -c <"$1")"; cat "$1"; } | sha1sum | awk '{print $1}'
+}
+
+# tree_verify DIR COMMIT: files under DIR match the commit; nothing missing, nothing extra in lib/ and templates/
+tree_verify() {
+    local dir=$1 commit=$2 tree line sha path n=0
+    tree=$(gh_api "git/trees/${commit}?recursive=1" | jq -r 'select(.truncated == false) | .tree[] | select(.type == "blob") | "\(.sha) \(.path)"') || return 1
+    [[ -n $tree ]] || return 1
+    while read -r sha path; do
+        [[ -n $path ]] || continue
+        [[ -f $dir/$path ]] || return 1
+        [[ $(git_blob_sha "$dir/$path") == "$sha" ]] || { err "$(t update_file_mismatch "$path")"; return 1; }
+        n=$((n + 1))
+    done <<<"$tree"
+    while IFS= read -r path; do
+        grep -qxF "${path#"$dir"/}" <<<"$(cut -d' ' -f2- <<<"$tree")" || { err "$(t update_file_mismatch "${path#"$dir"/}")"; return 1; }
+    done < <(find "$dir/lib" "$dir/templates" "$dir/tinybox.sh" -type f)
+    (( n > 0 ))
+}
+
+cmd_self_update() { # [--force]
     [[ $REPO_OWNER != "__""OWNER__" ]] || die "$(t repo_unset)"
-    local tmp url ref=${TB_REF:-main} src f snap newver
-    url="https://github.com/${REPO_OWNER}/${REPO_NAME}/archive/refs/heads/${ref}.tar.gz"
+    local ref=${TB_REF:-} commit tmp src f snap newver
+    if [[ -z $ref ]]; then
+        ref=$(latest_release "${REPO_OWNER}/${REPO_NAME}") || die "$(t update_no_release)"
+    fi
+    commit=$(gh_api "commits/${ref}" | jq -r '.sha // empty' 2>/dev/null) || true
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "$(t update_no_commit "$ref")"
     tmp=$(mktemp -d)
-    fetch "$url" "$tmp/src.tgz" || die "$(t download_fail) $url"
-    tar -xzf "$tmp/src.tgz" -C "$tmp"
+    fetch "https://github.com/${REPO_OWNER}/${REPO_NAME}/archive/${commit}.tar.gz" "$tmp/src.tgz" || { rm -rf "$tmp"; die "$(t download_fail) $ref"; }
+    tar -xzf "$tmp/src.tgz" -C "$tmp" || { rm -rf "$tmp"; die "$(t download_fail) $ref"; }
     src=$(find "$tmp" -maxdepth 1 -mindepth 1 -type d | head -n1)
-    [[ -f $src/tinybox.sh ]] || die "unexpected archive layout"
-    for f in "$src/tinybox.sh" "$src"/lib/*.sh; do bash -n "$f" || die "downloaded script has syntax errors: ${f##*/}"; done
+    [[ -f $src/tinybox.sh ]] || { rm -rf "$tmp"; die "unexpected archive layout"; }
+    if tree_verify "$src" "$commit"; then
+        ok "$(t update_verified "$ref" "${commit:0:12}")"
+    elif [[ ${TB_ALLOW_UNVERIFIED:-0} == 1 ]]; then
+        warn "$(t checksum_skip)"
+    else
+        rm -rf "$tmp"; die "$(t update_unverified "$ref")"
+    fi
+    for f in "$src/tinybox.sh" "$src"/lib/*.sh; do bash -n "$f" || { rm -rf "$tmp"; die "downloaded script has syntax errors: ${f##*/}"; }; done
     newver=$(bash "$src/tinybox.sh" version 2>/dev/null || echo '?')
-    info "TinyBox: $TB_VERSION -> $newver"
-    snap=$(snapshot_create "pre-update-$TB_VERSION") || die "$(t snap_fail)"
+    info "TinyBox: $TB_VERSION -> $newver ($ref)"
+    if [[ $newver == "$TB_VERSION" && ${1:-} != --force && -z ${TB_REF:-} ]]; then
+        rm -rf "$tmp"; ok "TinyBox $TB_VERSION $(t up_to_date)"; return 0
+    fi
+    snap=$(snapshot_create "pre-update-$TB_VERSION") || { rm -rf "$tmp"; die "$(t snap_fail)"; }
     TB_HOME=$src self_install
     rm -rf "$tmp"
     if "$TB_DIR/script/tinybox.sh" _regen && svc_active "$SVC_CORE"; then
@@ -414,13 +476,21 @@ migrate() {
     fi
     have nft || pkg_try nftables
     have nft && NFT_STATE=''
+    if [[ $(jq --version 2>/dev/null) =~ ^jq-1\.[0-6]([^0-9]|$) ]]; then ( jq_static_install ) || true; fi
+    # 1.2.1: re-read merged remotes through the stricter parser; logs and backups become owner-only
+    [[ -s $(merge_file) ]] && { merge_refresh quiet || true; }
+    chmod 600 /root/tinybox-backup-*.tar.gz 2>/dev/null || true
     cfg_set TB_SCHEMA "$TB_SCHEMA_VERSION"
 }
 
 # ---------- uninstall ----------
 cmd_uninstall() {
-    local purge_log=0
-    [[ ${1:-} == --purge ]] && purge_log=1
+    local purge_log=0 a
+    for a in "$@"; do [[ $a == --purge ]] && purge_log=1; done
+    # never remove anything but a TinyBox directory, whatever TB_DIR says
+    if [[ $TB_DIR != /?*/* && $TB_DIR != /etc/tinybox ]] || [[ ! -f $TB_DIR/tinybox.conf && ! -d $TB_DIR/script ]]; then
+        die "$(t uninstall_bad_dir "$TB_DIR")"
+    fi
     warn "$(t uninstall_warn)"
     confirm "$(t confirm_uninstall)" n || return 0
     tick_remove
@@ -436,9 +506,11 @@ cmd_uninstall() {
         "$(ACME_HOME)/acme.sh" --uninstall --config-home "$(ACME_HOME)/data" >/dev/null 2>&1 || true
     fi
     cron_remove_all
-    rm -f /usr/local/bin/tinybox
-    [[ $(readlink -f /usr/local/bin/tb 2>/dev/null) == "$TB_DIR/script/tinybox.sh" || ! -e /usr/local/bin/tb ]] && rm -f /usr/local/bin/tb
-    rm -rf "$TB_DIR"
+    local l
+    for l in /usr/local/bin/tinybox /usr/local/bin/tb; do
+        if [[ -L $l && $(readlink "$l") == "$TB_DIR/script/tinybox.sh" ]]; then rm -f "$l"; fi
+    done
+    rm -rf "${TB_DIR:?}"
     [[ $purge_log == 1 ]] && rm -f "$TB_LOG"
     printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$(t uninstall_done)"
 }

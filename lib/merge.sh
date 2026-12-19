@@ -18,30 +18,78 @@ merge_base() {
 
 merge_entries() { if [[ -s $(merge_file) ]]; then grep -v '^[[:space:]]*$' "$(merge_file)" || true; fi; }
 
+# A remote subscription is untrusted input: it is size-limited, and only share links, proxy entries of known
+# types and plain YAML lines get through. Names are cleaned like local node names.
+MERGE_MAX_BYTES=1048576
+MERGE_MAX_NODES=200
+MERGE_SB_TYPES='["vless","vmess","trojan","shadowsocks","hysteria","hysteria2","tuic","anytls","shadowtls","naive"]'
+
+# merge_get URL OUT -> HTTP(S) only, no other schemes on redirect, size-capped
+merge_get() {
+    if have curl; then
+        curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-redirs 3 --max-filesize "$MERGE_MAX_BYTES" \
+            --connect-timeout 10 -m 30 -o "$2" "$1" 2>/dev/null || return 1
+    else
+        fetch "$1" "$2" 2>/dev/null || return 1
+    fi
+    (( $(wc -c <"$2") <= MERGE_MAX_BYTES ))
+}
+
+merge_name() { sanitize_name "$1"; }
+
+# clash proxies block -> cleaned block on stdout; fails on anything that is not a plain proxy list
+# (anchors, aliases, tags, block scalars, top-level keys)
+merge_clean_clash() { # PREFIX < proxies-lines
+    local prefix=$1 line n=0 name
+    local re_item='^  - name: *"?([^"]*)"? *$' re_kv='^    ( *)[A-Za-z0-9_-]+: *(.*)$' re_li='^      +- +(.*)$'
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        [[ -z ${line//[[:space:]]/} ]] && continue
+        [[ $line != *[[:cntrl:]]* ]] || return 1
+        if [[ $line =~ $re_item ]]; then
+            n=$((n + 1)); (( n <= MERGE_MAX_NODES )) || return 1
+            name=$(merge_name "${prefix:+$prefix-}${BASH_REMATCH[1]}")
+            [[ -n $name ]] || return 1
+            printf '  - name: %s\n' "$(yq_str "$name")"
+        elif [[ $line =~ $re_kv || $line =~ $re_li ]]; then
+            [[ ${BASH_REMATCH[2]:-${BASH_REMATCH[1]}} =~ ^[\&\*\!\|\>] ]] && return 1
+            printf '%s\n' "$line"
+        else
+            return 1
+        fi
+    done
+    (( n > 0 ))
+}
+
 # fetch one remote into DIR; returns 1 when nothing usable came back
 merge_fetch() { # BASE PREFIX DIR
-    local base=$1 prefix=$2 dir=$3 tmp links json clash
+    local base=$1 prefix=$2 dir=$3 tmp links json clash l
     tmp=$(mktemp -d)
-    if fetch "$base/links.txt" "$tmp/links" 2>/dev/null && grep -q '://' "$tmp/links"; then :
-    elif fetch "$base/sub" "$tmp/sub" 2>/dev/null && base64 -d <"$tmp/sub" >"$tmp/links" 2>/dev/null && grep -q '://' "$tmp/links"; then :
+    if merge_get "$base/links.txt" "$tmp/links" && grep -q '://' "$tmp/links"; then :
+    elif merge_get "$base/sub" "$tmp/sub" && base64 -d <"$tmp/sub" >"$tmp/links" 2>/dev/null && grep -q '://' "$tmp/links"; then :
     else rm -rf "$tmp"; return 1; fi
-    links=$(grep '://' "$tmp/links")
+    # one share link per line, nothing else
+    links=$(tr -d '\r' <"$tmp/links" | LC_ALL=C grep -E '^[a-z][a-z0-9+.-]{1,15}://[^[:space:][:cntrl:]]+$' | head -n "$MERGE_MAX_NODES") || true
+    [[ -n $links ]] || { rm -rf "$tmp"; return 1; }
     if [[ -n $prefix ]]; then
         links=$(while IFS= read -r l; do
             if [[ $l == *'#'* ]]; then printf '%s#%s-%s\n' "${l%%#*}" "$(urlencode "$prefix")" "${l#*#}"; else printf '%s\n' "$l"; fi
         done <<<"$links")
     fi
     json='[]'
-    if fetch "$base/singbox.json" "$tmp/sb" 2>/dev/null; then
-        json=$(jq -c --arg p "${prefix:+$prefix-}" '[.outbounds[]? | select(.type as $t
-            | ["selector", "urltest", "direct", "block", "dns"] | index($t) | not) | .tag = $p + .tag]' "$tmp/sb" 2>/dev/null) || json='[]'
+    if merge_get "$base/singbox.json" "$tmp/sb"; then
+        json=$(jq -c --arg p "${prefix:+$prefix-}" --argjson types "$MERGE_SB_TYPES" --argjson max "$MERGE_MAX_NODES" '
+            [.outbounds[]? | select(type == "object" and (.type | type) == "string" and (.tag | type) == "string")
+             | select(.type as $t | $types | index($t))
+             | del(.detour, .bind_interface, .inet4_bind_address, .inet6_bind_address, .routing_mark, .reuse_addr,
+                   .netns, .domain_resolver, .domain_strategy, .tls.certificate_path, .tls.key_path)
+             | .tag = ($p + .tag | gsub("[[:cntrl:]\"\u0027\\\\`#,:{}\\[\\]&|<>$;]"; "") | gsub(" "; "-") | .[0:48])
+             | select(.tag != "")] | .[0:$max]' "$tmp/sb" 2>/dev/null) || json='[]'
     fi
     clash=''
-    if fetch "$base/clash.yaml" "$tmp/clash" 2>/dev/null; then
-        clash=$(awk '/^proxies:/{on=1; next} on && /^[^[:space:]#-]/{exit} on' "$tmp/clash" | sed '/^[[:space:]]*$/d')
-        if [[ -n $prefix ]]; then
-            clash=$(sed -E "s/^(  - name: )\"?([^\"]*)\"?\$/\\1\"${prefix//\//\\/}-\\2\"/" <<<"$clash")
-        fi
+    if merge_get "$base/clash.yaml" "$tmp/clash"; then
+        clash=$(awk '/^proxies:/{on=1; next} on && /^[^[:space:]#-]/{exit} on' "$tmp/clash" | merge_clean_clash "$prefix") || {
+            clash=''; log WARN "merge: $base clash.yaml rejected (unexpected content)"; }
     fi
     mkdir -p "$dir"
     printf '%s\n' "$links" >"$dir/links"
@@ -107,14 +155,16 @@ local_tags_json() {
 
 merge_add() { # URL [--prefix P]
     local url=${1:-} prefix='' base n tags dup
-    [[ $url =~ ^https?:// ]] || die "usage: tinybox merge add URL [--prefix NAME]"
+    local re_url="^https?://[][A-Za-z0-9._~%:@!\$&'()*+,;=/-]+\$"
+    [[ $url =~ $re_url ]] || die "usage: tinybox merge add URL [--prefix NAME]"
     shift
     while [[ $# -gt 0 ]]; do
         case $1 in --prefix) prefix=$(sanitize_name "${2:-}"); shift ;; *) die "unknown option: $1" ;; esac
         shift
     done
     base=$(merge_base "$url")
-    grep -q "^${base} " "$(merge_file)" 2>/dev/null && die "$(t merge_exists)"
+    awk -v b="$base" '$1 == b {f = 1} END {exit !f}' "$(merge_file)" 2>/dev/null && die "$(t merge_exists)"
+    [[ $base == http://* ]] && warn "$(t merge_http)"
     local tmp; tmp=$(mktemp -d)
     merge_fetch "$base" "$prefix" "$tmp/x" || { rm -rf "$tmp"; die "$(t merge_fetch_fail "$base")"; }
     n=$(wc -l <"$tmp/x/links")

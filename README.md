@@ -65,7 +65,7 @@ TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-
 - **状态面板**：服务运行时长、内存、每个节点的监听状态与流量、每个用户的用量（`tinybox status`）。
 - **健康检查**：每 5 分钟检查服务与全部端口，异常时先复查，再校验配置并自动重启；证书到期前提醒。
 - **Telegram 通知**：服务异常、证书将到期、用户超额 / 到期、每日日报，可按事件开关。
-- **安全的更新**：sing-box 下载后校验官方 SHA256，配置校验或启动失败自动回滚；脚本更新前自动快照，失败自动回滚；`tinybox snapshot` 手动快照与恢复。
+- **安全的更新**：sing-box 下载后校验官方 SHA256，配置校验或启动失败自动回滚；脚本更新到最新发布版本，安装前逐个文件与发布提交比对，更新前自动快照，失败自动回滚；`tinybox snapshot` 手动快照与恢复。
 
 **路由**
 - **解锁检测**：ChatGPT、Claude、Gemini、Netflix、Disney+、YouTube Premium、TikTok，可分别以服务器出口和 WARP 出口检测。
@@ -108,6 +108,8 @@ TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-
 | Alpine | 3.16+ | OpenRC | 需先 `apk add bash curl` |
 | Arch Linux | 滚动 | systemd | |
 
+v1.2.1 实测范围：Debian 12 VPS（从 1.2.0 升级，节点与订阅不变）；Debian 11 / 12 / 13、Ubuntu 20.04 / 22.04 / 24.04 在 chroot 中完成安装、修改与卸载测试（模拟 init）。其他系统按兼容设计，本版本未实测。
+
 | 架构 | 说明 |
 | --- | --- |
 | amd64 / arm64 / armv7 / s390x | sing-box 官方提供构建的架构均可使用（另支持 386、riscv64） |
@@ -126,7 +128,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/instal
 在终端中运行时只问一次（15 秒内不输入即按快速模式继续）：
 
 ```text
-== TinyBox 1.2.0 ==
+== TinyBox 1.2.1 ==
   1) 快速模式（默认）：全自动检测并安装，无需回答问题
   2) 自定义模式：向导选择协议、节点、功能模块、订阅与域名
 选择安装模式（15 秒后默认快速模式） [1]:
@@ -311,7 +313,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/instal
     |_|  |_|_| |_|\__, |____/ \___/_/\_\
                    __/ |
                   |___/
-  v1.2.0  sing-box 1.14.10  |  代理服务 运行中  |  203.0.113.10
+  v1.2.1  sing-box 1.14.10  |  代理服务 运行中  |  203.0.113.10
   协议: reality,hy2,tuic,ss,anytls  |  用户: 3
 ------------------------------------------------------------
    1) 安装 / 重装
@@ -342,7 +344,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/instal
 
 ```text
 == 运行状态 ==
-  TinyBox          1.2.0
+  TinyBox          1.2.1
   sing-box         1.14.10
   代理服务         运行中  up 2d 4h
   订阅服务         运行中 (busybox)
@@ -401,7 +403,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/instal
 | `tinybox snapshot list\|create\|restore N` | 配置快照与回滚 |
 | `tinybox status` / `logs [-f]` / `speedtest` / `env` | 状态 / 日志 / 测速 / 环境信息 |
 | `tinybox optimize [--revert\|--status]` / `ssh` | 系统优化 / SSH 加固子菜单 |
-| `tinybox update` / `update-core` | 更新脚本（先快照，失败自动回滚）/ 更新 sing-box（校验或启动失败自动回滚） |
+| `tinybox update` / `update-core` | 更新到最新发布版本（校验文件、先快照，失败自动回滚）/ 更新 sing-box（校验或启动失败自动回滚） |
 | `tinybox backup [文件]` / `restore <文件>` | 备份 / 恢复 |
 | `tinybox uninstall [--yes] [--purge]` | 卸载 |
 
@@ -540,9 +542,12 @@ SSH 加固（改端口、仅密钥登录）是**可选**的子菜单，默认不
 - **订阅防扫描**：随机高位端口 + 128 位随机路径，根路径与错误路径不返回内容；泄露后 `tinybox rotate-token`（用户为 `tinybox user rotate`）即可失效旧地址；可用 `tinybox sub-allow` 限制来源网段。
 - **证书固定**：无域名时，Hysteria2 / TUIC 链接携带 `pinSHA256`，mihomo 使用 `fingerprint`，sing-box 客户端直接内嵌证书，不是简单跳过验证。
 - **防泄露建议**：客户端使用 TUN 模式 + fake-ip，并关闭 IPv6（生成的 mihomo 与 sing-box 配置已默认如此），可避免 DNS 与 WebRTC 泄露。
-- **服务端防滥用**：默认屏蔽 BT 与访问服务器内网地址。
-- **最小权限**：systemd 下服务仅保留网络相关 capability；配置与密钥文件权限为 600。
-- **可校验**：sing-box 与 Caddy 的下载均校验官方发布的 SHA256。
+- **服务端防滥用**：默认屏蔽 BT，并拒绝访问服务器本机、内网、链路本地（含 `169.254.169.254`）地址，解析到这些地址的域名（如 `localtest.me`）同样拒绝。
+- **最小权限**：systemd 下服务仅保留网络相关 capability，订阅服务另有 systemd 沙箱；TinyBox 创建的文件默认仅 root 可读，配置、密钥、备份与日志权限为 600。
+- **可校验**：sing-box 与 Caddy 校验官方发布的 SHA256，acme.sh 与 jq 固定版本并校验 SHA256；拿不到校验值时拒绝安装（`TB_ALLOW_UNVERIFIED=1` 可跳过）。
+- **远程订阅过滤**：`tinybox merge` 合并的远程订阅会限制大小、只保留已知类型的节点并清理危险字段。
+
+安全审计与修复记录见 [docs/security-audit.md](docs/security-audit.md)。
 
 ## 常见问题
 

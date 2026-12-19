@@ -65,7 +65,7 @@ TinyBox is a pure-Bash deployment and management tool for [sing-box](https://git
 - **Status dashboard**: uptime, memory, listening state and traffic per node, usage per user (`tinybox status`).
 - **Health checks**: every 5 minutes the service and every port are checked; problems are re-checked, then the config is validated and the service restarted; certificate expiry warnings.
 - **Telegram notifications**: service down, certificate expiring, user over quota / expired, daily report, each event switchable.
-- **Safe updates**: sing-box archives are verified against the official SHA256 and rolled back when the config check or the start fails; script updates take a snapshot first and roll back on failure; `tinybox snapshot` for manual snapshots.
+- **Safe updates**: sing-box archives are verified against the official SHA256 and rolled back when the config check or the start fails; script updates install the latest release only after every file matches the release commit, take a snapshot first and roll back on failure; `tinybox snapshot` for manual snapshots.
 
 **Routing**
 - **Availability check**: ChatGPT, Claude, Gemini, Netflix, Disney+, YouTube Premium, TikTok, from the server exit and from WARP.
@@ -108,6 +108,8 @@ Deliberately left out: a web panel and database, a dozen protocols at once, resi
 | Alpine | 3.16+ | OpenRC | run `apk add bash curl` first |
 | Arch Linux | rolling | systemd | |
 
+Tested for v1.2.1: a Debian 12 VPS (upgraded from 1.2.0 with unchanged nodes and subscriptions); install, changes and uninstall on Debian 11 / 12 / 13 and Ubuntu 20.04 / 22.04 / 24.04 in chroots with a simulated init. Other systems are supported by design but were not tested for this release.
+
 Architectures: any for which sing-box publishes Linux builds, including amd64, arm64, armv7, s390x (also 386 and riscv64).
 
 Virtualization: everything works on KVM / Xen / VMware / Hyper-V / bare metal. On OpenVZ / LXC / incus / Docker, items the container does not allow (swap, some sysctls) are skipped.
@@ -121,7 +123,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/instal
 In a terminal the installer asks once (no answer within 15 seconds means quick mode):
 
 ```text
-== TinyBox 1.2.0 ==
+== TinyBox 1.2.1 ==
   1) Quick mode (default): detects everything and installs, no questions
   2) Custom mode: a wizard for protocols, nodes, modules, subscription and domain
 Install mode (quick after 15 seconds) [1]:
@@ -310,7 +312,7 @@ Step-by-step notes (Chinese): [docs/quick-start.md](docs/quick-start.md).
 Run `tinybox` without arguments:
 
 ```text
-  v1.2.0  sing-box 1.14.10  |  Proxy running  |  203.0.113.10
+  v1.2.1  sing-box 1.14.10  |  Proxy running  |  203.0.113.10
   Protocols: reality,hy2,tuic,ss,anytls  |  Users: 3
 ------------------------------------------------------------
    1) Install / reinstall
@@ -341,7 +343,7 @@ Run `tinybox` without arguments:
 
 ```text
 == Status ==
-  TinyBox          1.2.0
+  TinyBox          1.2.1
   sing-box         1.14.10
   Proxy            running  up 2d 4h
   Subscription     running (busybox)
@@ -400,7 +402,7 @@ Run `tinybox` without arguments:
 | `tinybox snapshot list\|create\|restore N` | configuration snapshots |
 | `tinybox status` / `logs [-f]` / `speedtest` / `env` | status / logs / speed test / environment |
 | `tinybox optimize [--revert\|--status]` / `ssh` | tuning / SSH hardening submenu |
-| `tinybox update` / `update-core` | update TinyBox (snapshot first, automatic rollback) / update sing-box (rolled back when the check or start fails) |
+| `tinybox update` / `update-core` | update to the latest release (files verified, snapshot first, automatic rollback) / update sing-box (rolled back when the check or start fails) |
 | `tinybox backup [file]` / `restore <file>` | backup / restore |
 | `tinybox uninstall [--yes] [--purge]` | uninstall |
 
@@ -523,9 +525,12 @@ Changes live in their own files (`/etc/sysctl.d/99-tinybox.conf`, …) with orig
 - **Unguessable subscription** path (128-bit random) on a random port; `tinybox rotate-token` (or `tinybox user rotate` for a user) invalidates a leaked URL; `tinybox sub-allow` restricts who may fetch it.
 - **Certificate pinning** without a domain: `pinSHA256` in Hysteria2 links, `fingerprint` for mihomo, the certificate embedded in the sing-box profile.
 - **Leak prevention**: use the client in TUN mode with fake-ip and IPv6 disabled; the generated mihomo and sing-box profiles do this.
-- **Abuse prevention**: BitTorrent and connections to private addresses are rejected by default.
-- **Least privilege**: under systemd the service keeps only network capabilities; config and key files are mode 600.
-- **Verified downloads**: sing-box and Caddy archives are checked against the published SHA256.
+- **Abuse prevention**: BitTorrent is rejected by default, and so are connections to the server itself, private and link-local addresses (including `169.254.169.254`), also through domain names that resolve to them (such as `localtest.me`).
+- **Least privilege**: under systemd the service keeps only network capabilities and the subscription server runs in a systemd sandbox; files TinyBox creates are owner-only, and config, keys, backups and the log are mode 600.
+- **Verified downloads**: sing-box and Caddy archives are checked against the published SHA256, acme.sh and jq are pinned with SHA256 checksums; without a checksum the download is refused (`TB_ALLOW_UNVERIFIED=1` overrides).
+- **Filtered remote subscriptions**: subscriptions merged with `tinybox merge` are size-limited, reduced to known node types and stripped of risky fields.
+
+The security review and its fixes: [docs/security-audit.md](docs/security-audit.md).
 
 ## FAQ
 

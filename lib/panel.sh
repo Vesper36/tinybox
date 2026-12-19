@@ -105,7 +105,7 @@ menu_dns() {
         sel=$(ask "$(t choose)" 0)
         case $sel in
             1) printf '  %s\n' "$(t dns_examples)"
-               v=$(ask "DNS" "${SERVER_DNS:-local}"); cfg_set SERVER_DNS "$v" ;;
+               v=$(ask "DNS" "${SERVER_DNS:-local}"); cfg_try SERVER_DNS "$v" || continue ;;
             2) v=$(ask "prefer_ipv4 / prefer_ipv6 / ipv4_only / ipv6_only" "${DNS_STRATEGY:-prefer_ipv4}")
                case $v in prefer_ipv4|prefer_ipv6|ipv4_only|ipv6_only) cfg_set DNS_STRATEGY "$v" ;; *) warn "invalid"; continue ;; esac ;;
             3) cfg_set BLOCK_BT "$([[ ${BLOCK_BT:-1} == 1 ]] && echo 0 || echo 1)" ;;

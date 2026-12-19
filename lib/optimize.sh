@@ -55,7 +55,7 @@ opt_apply_sysctl() {
     mkdir -p "$TB_BACKUP_DIR" /etc/sysctl.d
     if [[ $BBR_OK == 1 && $IN_CONTAINER == 0 ]]; then
         modprobe tcp_bbr 2>/dev/null || true
-        [[ -d /etc/modules-load.d ]] && { echo tcp_bbr >"$MODULES_FILE"; opt_mark modules; }
+        [[ -d /etc/modules-load.d ]] && { echo tcp_bbr >"$MODULES_FILE"; chmod 644 "$MODULES_FILE"; opt_mark modules; }
     fi
     tmp=$(mktemp)
     echo "# Managed by TinyBox. Remove with: tinybox optimize --revert" >"$tmp"
@@ -104,6 +104,7 @@ opt_apply_journald() {
     (( MEM_MB < 1024 )) && cap=50M
     mkdir -p "$(dirname "$JOURNALD_FILE")"
     printf '# Managed by TinyBox\n[Journal]\nSystemMaxUse=%s\nRuntimeMaxUse=%s\nMaxRetentionSec=1week\n' "$cap" "$cap" >"$JOURNALD_FILE"
+    chmod 644 "$JOURNALD_FILE"
     systemctl restart systemd-journald 2>/dev/null || true
     opt_mark journald; ok "journald cap $cap"
 }
@@ -112,6 +113,7 @@ opt_apply_limits() {
     [[ -d /etc/security ]] || return 0
     mkdir -p /etc/security/limits.d
     printf '# Managed by TinyBox\n* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n' >"$LIMITS_FILE"
+    chmod 644 "$LIMITS_FILE"
     opt_mark limits; ok "nofile limit 1048576"
 }
 
@@ -194,7 +196,7 @@ ssh_reload() {
         fi
         systemctl restart "$svc"
     else
-        rc-service "$svc" restart
+        rc-service "$svc" restart 8>&-
     fi
 }
 

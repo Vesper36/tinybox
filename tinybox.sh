@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-TB_VERSION=1.2.0
+TB_VERSION=1.2.1
 TB_SCHEMA_VERSION=3
 REPO_OWNER="Vesper36"
 REPO_NAME=tinybox
@@ -24,7 +24,8 @@ TB_YES=${TB_YES:-0}
 
 TB_HOME=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 export PATH="$TB_BIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-umask 022
+# files TinyBox creates are private unless made public on purpose (subscription files, service files)
+umask 077
 
 for _f in utils i18n env firewall optimize singbox protocols subscription argo users traffic watch unlock merge domain settings tui wizard maintain panel; do
     # shellcheck disable=SC1090
@@ -81,7 +82,8 @@ System
   status | logs [-f] | speedtest | env
   start | stop | restart
   optimize [--revert|--status] | ssh
-  update                      update TinyBox scripts (snapshot first, automatic rollback)
+  update [--force]            update to the latest release (files verified against the release commit,
+                              snapshot first, automatic rollback); TB_REF=BRANCH|TAG picks another ref
   update-core                 update sing-box (rolls back if the config check fails)
   backup [FILE] | restore FILE
   uninstall [--yes] [--purge]
@@ -123,6 +125,8 @@ set -- ${args[@]+"${args[@]}"}
 
 i18n_init
 mkdir -p "$(dirname "$TB_LOG")" 2>/dev/null || true
+# logs written by 1.2.0 and earlier were world-readable
+if [[ -f $TB_LOG && ${EUID:-$(id -u)} -eq 0 ]]; then chmod 600 "$TB_LOG" 2>/dev/null || true; fi
 cfg_load
 detect_all
 
@@ -137,6 +141,12 @@ main() {
         help|-h|--help) usage; return ;;
     esac
     require_root
+    # one change at a time: everything except the panel and read-only commands takes the lock
+    case $cmd in
+        panel|menu|status|sub|nodes|links|logs|env|speedtest|speed|unlock|_acme-pre|_acme-post) ;;
+        _tick) tb_lock nowait || return 0 ;;
+        *) tb_lock ;;
+    esac
     case $cmd in
         panel|menu) panel ;;
         install) cmd_install "$@" ;;
@@ -162,7 +172,7 @@ main() {
         rotate-token) needs_install; rotate_token; show_nodes ;;
         regen-keys) needs_install; confirm "$(t confirm_regen)" n || return 0; regen_keys; apply_all; show_nodes ;;
         host) needs_install
-              if [[ ${1:-auto} == auto ]]; then cfg_unset PUBLIC_HOST; else cfg_set PUBLIC_HOST "$1"; fi
+              if [[ ${1:-auto} == auto ]]; then cfg_unset PUBLIC_HOST; else cfg_set PUBLIC_HOST "$(link_host_norm "$1")"; fi
               sub_generate; show_nodes ;;
         domain) needs_install; cmd_domain "$@" ;;
         dns) needs_install; [[ -n ${1:-} ]] || die "usage: tinybox dns SERVER"; cfg_set SERVER_DNS "$1"; config_build; core_restart ;;
@@ -186,7 +196,7 @@ main() {
                 *) opt_apply ;;
             esac ;;
         ssh) ssh_menu ;;
-        update) cmd_self_update ;;
+        update) cmd_self_update "${1:-}" ;;
         update-core|update-singbox) needs_install; sb_update ;;
         backup) needs_install; cmd_backup "${1:-}" ;;
         restore) cmd_restore "${1:-}" ;;
@@ -239,7 +249,7 @@ cmd_domain() {
             cfg_set DOMAIN_REDIRECT "$(onoff "${1:-}")"
             if [[ $DOMAIN_REDIRECT == 1 ]]; then fw_open 80 tcp; else fw_close 80 tcp; fi
             sub_server_setup ;;
-        cdn-addr) [[ -n ${1:-} ]] || die "usage: tinybox domain cdn-addr ADDR"; cfg_set WS_CDN_ADDR "$1"; sub_generate; show_nodes ;;
+        cdn-addr) [[ -n ${1:-} ]] || die "usage: tinybox domain cdn-addr ADDR"; cfg_set WS_CDN_ADDR "$(host_bare "$1")"; sub_generate; show_nodes ;;
         menu) domain_menu ;;
         *) die "usage: tinybox domain set|show|remove|redirect|cdn-addr" ;;
     esac
