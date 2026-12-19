@@ -48,45 +48,35 @@ self_install() {
     TB_HOME=$dst
 }
 
-# interactive protocol picker -> echoes comma list
-choose_protocols() {
-    local def=${PROTOCOLS:-reality,hy2} ans
-    printf '  reality = %s\n  hy2     = %s\n  tuic    = %s\n  ss      = %s\n  anytls  = %s\n  ws      = %s\n' \
-        "$(proto_label reality) (TCP)" "$(proto_label hy2) (UDP)" "$(proto_label tuic) (UDP)" \
-        "$(proto_label ss) (TCP/UDP)" "$(proto_label anytls) (TCP)" "$(proto_label ws) - $(t needs_domain)" >&2
-    ans=$(ask "$(t ask_protocols)" "$def")
-    printf '%s' "${ans// /}"
+declare -A OPT
+
+# protocols of a quick installation
+QUICK_PROTOCOLS=reality,hy2
+
+# quick or custom, asked once in an interactive terminal; quick after a short timeout
+install_mode_prompt() {
+    local ans=''
+    {
+        title "TinyBox $TB_VERSION"
+        printf '  1) %s\n  2) %s\n' "$(t mode_quick)" "$(t mode_custom)"
+    } >&2
+    read -r -t 15 -p "$(t mode_ask) [1]: " ans </dev/tty 2>/dev/tty || { echo >&2; ans=1; }
+    case $ans in 2|c|C|custom) echo custom ;; *) echo quick ;; esac
 }
 
 cmd_install() {
-    local protos='' name='' dns='' sni='' nat='' lowmem='' optimize=ask p list=() ports=() kv regen_pending=0
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            --protocols|-p) protos=$2; shift ;;
-            --name|-n) name=$2; shift ;;
-            --dns) dns=$2; shift ;;
-            --sni) sni=$2; shift ;;
-            --nat-range) nat=$2; shift ;;
-            --host) cfg_set PUBLIC_HOST "$2"; shift ;;
-            --port) ports+=("$2"); shift ;;   # proto=port
-            --low-mem) lowmem=$2; shift ;;
-            --optimize) optimize=yes ;;
-            --no-optimize) optimize=no ;;
-            --block-bt) cfg_set BLOCK_BT "${2:-1}"; shift ;;
-            --block-private) cfg_set BLOCK_PRIVATE "${2:-1}"; shift ;;
-            --log) cfg_set LOG_ENABLED 1 ;;
-            --hop) cfg_set HY2_HOP "$2"; shift ;;
-            --no-traffic) cfg_set TRAFFIC_ACCT off ;;
-            --yes|-y) TB_YES=1 ;;
-            --regen) regen_pending=1 ;;
-            *) die "unknown option: $1" ;;
-        esac
-        shift
-    done
+    local mode nargs=$# nat
+    settings_reset
+    settings_parse "$@"
     require_root
     [[ -n $ARCH ]] || die "$(t arch_unsupported "$ARCH_RAW")"
     [[ $INIT_SYS != none ]] || die "$(t no_init)"
-    title "TinyBox $TB_VERSION - $(t install_title)"
+    mode=${OPT[mode]:-}
+    if [[ -z $mode ]]; then
+        if [[ $nargs == 0 && -t 0 && ${TB_YES:-0} != 1 ]]; then mode=$(install_mode_prompt); else mode=quick; fi
+    fi
+    if [[ $mode == custom ]] && [[ ! -t 0 || ! -t 1 ]]; then die "$(t custom_needs_tty)"; fi
+    title "TinyBox $TB_VERSION - $(t install_title) ($(t "mode_name_$mode"))"
     deps_install
     self_install
     info "$(t detecting_net)"
@@ -94,66 +84,74 @@ cmd_install() {
     cfg_set PUBLIC_V4 "$PUBLIC_V4"; cfg_set PUBLIC_V6 "$PUBLIC_V6"; cfg_set IS_NAT "$IS_NAT"
     env_report
 
-    # NAT handling
-    if [[ -n $nat ]]; then
-        [[ $nat =~ ^[0-9]+-[0-9]+$ ]] || die "--nat-range expects START-END"
-        cfg_set NAT_RANGE "$nat"
+    # NAT: the provider's port range is the one thing that cannot be detected
+    if has_opt nat-range; then :
     elif [[ $IS_NAT == 1 && -z ${NAT_RANGE:-} ]]; then
         warn "$(t nat_detected)"
         nat=$(ask "$(t ask_nat_range)" "")
-        if [[ $nat =~ ^[0-9]+-[0-9]+$ ]]; then cfg_set NAT_RANGE "$nat"; else warn "$(t nat_no_range)"; fi
+        if [[ $nat =~ ^[0-9]+-[0-9]+$ ]]; then OPT[nat-range]=$nat; else warn "$(t nat_no_range)"; fi
     fi
 
-    # naming & settings
-    [[ -n $name ]] || name=${NODE_PREFIX:-$(ask "$(t ask_name)" "$(node_prefix)")}
-    cfg_set NODE_PREFIX "$(sanitize_name "$name")"
-    [[ -n $dns ]] && cfg_set SERVER_DNS "$dns"
+    if [[ $mode == custom ]]; then
+        wizard_install || { warn "$(t wz_cancelled)"; return 1; }
+    fi
+    cfg_set INSTALL_MODE "$mode"
+
+    # defaults of a first installation, then the chosen options
+    [[ -n ${NODE_PREFIX:-} ]] || cfg_set NODE_PREFIX "$(node_prefix)"
     [[ -n ${SERVER_DNS:-} ]] || cfg_set SERVER_DNS local
-    [[ -n $lowmem ]] && cfg_set LOW_MEM "$lowmem"
     [[ -n ${LOW_MEM:-} ]] || cfg_set LOW_MEM auto
-    [[ -n $sni ]] && cfg_set REALITY_SNI "$sni"
     [[ -n ${BLOCK_BT:-} ]] || cfg_set BLOCK_BT 1
     [[ -n ${BLOCK_PRIVATE:-} ]] || cfg_set BLOCK_PRIVATE 1
     [[ -n ${LOG_ENABLED:-} ]] || cfg_set LOG_ENABLED 0
+    settings_apply_config
 
-    # optimization
-    if [[ $optimize == ask ]]; then
-        confirm "$(t ask_optimize)" y && optimize=yes || optimize=no
+    # optimization: on for a first quick installation, otherwise as chosen before
+    if ! has_opt optimize && [[ -z ${OPTIMIZED:-} ]]; then OPT[optimize]=on; fi
+    if has_opt optimize; then
+        if [[ ${OPT[optimize]} == on && ${OPTIMIZED:-0} != 1 ]]; then opt_apply
+        elif [[ ${OPT[optimize]} == off && ${OPTIMIZED:-0} == 1 ]]; then opt_revert
+        elif [[ ${OPT[optimize]} == off ]]; then cfg_set OPTIMIZED 0; fi
+        unset 'OPT[optimize]'
     fi
-    [[ $optimize == yes ]] && opt_apply
 
     title "sing-box"
     sb_install
-    [[ $regen_pending == 1 ]] && regen_keys
+    [[ ${OPT[regen]:-0} == 1 ]] && regen_keys
     ensure_secrets
 
-    [[ -n $protos ]] || protos=$(choose_protocols)
-    for p in ${protos//,/ }; do
-        p=$(proto_alias "$p")
-        proto_valid "$p" || die "$(t unknown_proto "$p")"
-        [[ $p == ws && ( -z ${DOMAIN:-} || ${CERT_READY:-0} != 1 ) ]] && { warn "$(t ws_needs_domain)"; continue; }
-        [[ " ${list[*]} " == *" $p "* ]] || list+=("$p")
-    done
-    [[ ${#list[@]} -gt 0 ]] || die "$(t no_proto)"
-    # drop protocols no longer wanted
-    for p in $(proto_list_enabled); do
-        [[ " ${list[*]} " == *" $p "* ]] || proto_release "$p"
-    done
-    for p in "${list[@]}"; do
-        local want=''
-        for kv in "${ports[@]}"; do [[ ${kv%%=*} == "$p" ]] && want=${kv#*=}; done
-        if [[ -n $want ]]; then proto_add "$p" "$want"; else proto_add "$p"; fi
-    done
-    cfg_set PROTOCOLS "$(IFS=,; printf '%s' "${list[*]}")"
+    has_opt protocols || OPT[protocols]=${PROTOCOLS:-$QUICK_PROTOCOLS}
+    if [[ ${OPT[domain]:-off} != off ]]; then settings_apply_protocols defer; else settings_apply_protocols ''; fi
+    if [[ -z $(proto_list_enabled) ]]; then
+        # only certificate-bound nodes were chosen: start with Reality until the certificate exists
+        proto_init reality; cfg_set PROTOCOLS reality
+    fi
     cfg_set INSTALLED_AT "$(date +%F)"
-
     cfg_set TB_SCHEMA "$TB_SCHEMA_VERSION"
+    settings_apply_sub_port
     apply_all
     sub_server_setup
+
+    if [[ ${OPT[domain]:-off} != off ]]; then
+        if ( settings_apply_domain ); then
+            cfg_load
+            if [[ -n ${DEFERRED_PROTOS:-} ]]; then
+                OPT[protocols]=$(printf '%s %s' "$(proto_list_enabled)" "$DEFERRED_PROTOS" | xargs | tr ' ' ',')
+                settings_apply_protocols ''
+            fi
+        else
+            cfg_load
+            warn "$(t domain_skipped)"
+        fi
+    fi
+    ( settings_apply_extras ) || warn "$(t extras_failed)"
+    cfg_load
+    apply_all
     cron_add "17 4 * * * $TB_CMD _cert-reload >/dev/null 2>&1" 2>/dev/null || true
     tick_install
     ok "$(t install_done)"
-    show_nodes
+    # the custom installation ends with QR codes for the links and subscriptions
+    if [[ $mode == custom ]]; then show_nodes --qr; else show_nodes; fi
     printf '\n%s\n' "$(t panel_hint)"
 }
 
@@ -409,6 +407,11 @@ migrate() {
         [[ -n ${TRAFFIC_ACCT:-} ]] || cfg_set TRAFFIC_ACCT on
         log INFO "migrated config schema $from -> 2"
     fi
+    if (( from < 3 )); then
+        # 1.1 -> 1.2: new settings keep their old behaviour (aggregated subscription named after the
+        # node prefix, Hysteria2 obfuscation on); credentials, ports, names and URLs are untouched
+        log INFO "migrated config schema $from -> 3"
+    fi
     have nft || pkg_try nftables
     have nft && NFT_STATE=''
     cfg_set TB_SCHEMA "$TB_SCHEMA_VERSION"
@@ -421,6 +424,7 @@ cmd_uninstall() {
     warn "$(t uninstall_warn)"
     confirm "$(t confirm_uninstall)" n || return 0
     tick_remove
+    argo_remove
     svc_remove "$SVC_SUB"
     svc_remove "$SVC_CORE"
     rm -rf "/etc/systemd/system/${SVC_SUB}.service.d"

@@ -1,4 +1,4 @@
-# Hysteria2 (UDP) with Salamander obfuscation
+# Hysteria2 (UDP), Salamander obfuscation unless $obfs is empty
 # Inputs: $users (array of {name, password})
 {
   type: "hysteria2",
@@ -6,7 +6,6 @@
   listen: $listen,
   listen_port: ($port | tonumber),
   users: ($users | map({ name, password })),
-  obfs: { type: "salamander", password: $obfs },
   tls: {
     enabled: true,
     alpn: [ "h3" ],
@@ -14,3 +13,4 @@
     key_path: $key
   }
 }
++ (if $obfs != "" then { obfs: { type: "salamander", password: $obfs } } else {} end)

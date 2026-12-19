@@ -91,7 +91,7 @@ user_used() { # NAME -> bytes up+down
 
 # ---------- commands ----------
 user_add() { # NAME [--quota GB] [--expire DATE|Nd] [--reset-day N]
-    local name=${1:-} quota=0 expire='' reset=0 db id
+    local name=${1:-} quota=0 expire='' reset=0
     [[ -n $name ]] || die "usage: tinybox user add NAME [--quota GB] [--expire YYYY-MM-DD|30d] [--reset-day 1-28]"
     shift
     user_valid_name "$name" || die "$(t bad_user_name "$name")"
@@ -107,6 +107,17 @@ user_add() { # NAME [--quota GB] [--expire DATE|Nd] [--reset-day N]
         shift
     done
     valid_reset_day "$reset" || die "$(t bad_reset_day)"
+    user_create "$name" "$quota" "$expire" "$reset"
+    users_apply
+    ok "$(t user_added "$name")"
+    user_show "$name"
+}
+
+# add a user record (no rebuild): NAME [QUOTA_BYTES] [EXPIRE] [RESET_DAY]
+user_create() {
+    local name=$1 quota=${2:-0} expire=${3:-} reset=${4:-0} db id
+    user_valid_name "$name" || die "$(t bad_user_name "$name")"
+    user_exists "$name" && die "$(t user_exists "$name")"
     db=$(users_db)
     id=$(jq '[.users[].id] + [1] | max + 1' <<<"$db")
     db=$(jq --arg n "$name" --argjson id "$id" --arg uuid "$(gen_uuid)" --arg pass "$(rand_pass 18)" \
@@ -115,9 +126,6 @@ user_add() { # NAME [--quota GB] [--expire DATE|Nd] [--reset-day N]
         '.users += [{name: $n, id: $id, uuid: $uuid, pass: $pass, token: $token, quota: $quota, expire: $exp,
                      reset_day: $reset, enabled: true, reason: "", created: $created}]' <<<"$db")
     users_save "$db"
-    users_apply
-    ok "$(t user_added "$name")"
-    user_show "$name"
 }
 
 user_del() { # NAME
@@ -227,7 +235,7 @@ users_list() {
 }
 
 user_show() { # NAME [--qr]
-    local name=${1:-} qr=${2:-} u base q p
+    local name=${1:-} qr=${2:-} u q p
     u=$(user_get "$name") || die "$(t user_not_found "$name")"
     (
         user_env "$name"
@@ -243,13 +251,7 @@ user_show() { # NAME [--qr]
             node_link "$p"
             [[ $qr == --qr ]] && show_qr "$(node_link "$p")"
         done
-        base=$(sub_base_url)
-        echo
-        printf '  %s %s\n' "$(pad "$(t sub_auto)" 22)" "$base/"
-        printf '  %s %s\n' "$(pad "$(t sub_universal)" 22)" "$base/sub"
-        printf '  %-22s %s\n' "Clash Meta / mihomo" "$base/clash.yaml"
-        printf '  %-22s %s\n' "sing-box" "$base/singbox.json"
-        [[ $qr == --qr ]] && show_qr "$base/"
+        sub_urls_print "$qr"
         proto_enabled ss && info "$(t user_no_ss)"
         return 0
     )

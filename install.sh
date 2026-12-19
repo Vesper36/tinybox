@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # TinyBox bootstrap installer.
 #   bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/install.sh)
-# Extra arguments are passed to "tinybox install", e.g.:
-#   bash <(curl -fsSL .../install.sh) --protocols reality,hy2 --name UK-Tiny --yes
+# Without arguments a terminal is asked once: 1 quick (default, after 15 s) or 2 custom (wizard).
+#   bash <(curl -fsSL .../install.sh) --custom          # wizard
+#   bash <(curl -fsSL .../install.sh) --quick           # fully automatic, no questions
+# Any other arguments are passed to "tinybox install" (scripted install, no questions), e.g.:
+#   bash <(curl -fsSL .../install.sh) --protocols reality,hy2,vmess --name UK-Tiny --sub-port random
 # SPDX-License-Identifier: MIT
 
 set -euo pipefail

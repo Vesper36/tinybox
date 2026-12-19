@@ -12,17 +12,16 @@
 
 </div>
 
-TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-box) 部署与管理工具。一条命令完成环境检测、系统优化、内核安装、协议配置、订阅生成和防火墙放行；之后通过 `tinybox`（或 `tb`）菜单完成日常管理。它只管理自己创建的文件与服务，可以与机器上已有的其他代理并存，卸载后系统恢复原状。
+TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-box) 部署与管理工具。一条命令完成环境检测、系统优化、内核安装、协议配置、订阅生成和防火墙放行；也可以选择自定义模式，用勾选式向导挑选协议、节点、功能模块、订阅方式与域名。之后通过 `tinybox`（或 `tb`）菜单完成日常管理。它只管理自己创建的文件与服务，可以与机器上已有的其他代理并存，卸载后系统恢复原状。
 
-**为什么选 TinyBox**：多用户配额、流量统计、健康检查、Telegram 通知、WARP 分流、端口跳跃、多服务器聚合订阅都在一个 Bash 工具里完成，而**常驻进程只有 sing-box 本身和一个约 1 MB 的 busybox 订阅服务**：没有 Web 面板、没有数据库、没有 nginx / cloudflared 常驻。流量由内核 nftables 计数，后台任务由每 5 分钟运行一次的 systemd timer 完成。实测 925 MB 内存的 VPS 上，5 个协议、3 个用户、WARP 分流同时开启时，sing-box RSS 在 55-70 MB 之间。
+**为什么选 TinyBox**：多用户配额、流量统计、健康检查、Telegram 通知、WARP 分流、端口跳跃、多服务器聚合订阅都在一个 Bash 工具里完成，而**常驻进程只有 sing-box 本身和一个约 1 MB 的 busybox 订阅服务**：没有 Web 面板、没有数据库、没有 nginx 常驻；Caddy 只在配置域名时使用，cloudflared 只在选择 Argo 节点时下载。流量由内核 nftables 计数，后台任务由每 5 分钟运行一次的 systemd timer 完成。实测 925 MB 内存的 VPS 上，5 个协议、3 个用户、WARP 分流同时开启时，sing-box RSS 在 55-70 MB 之间。
 
 ## 目录
 
 - [特性](#特性)
 - [与同类工具对比](#与同类工具对比)
 - [支持的系统](#支持的系统)
-- [一键安装](#一键安装)
-- [快速上手](#快速上手)
+- [安装模式](#安装模式)（快速 / 自定义向导 / 参数）
 - [管理面板](#管理面板)
 - [命令行用法](#命令行用法)
 - [订阅与客户端](#订阅与客户端)
@@ -42,14 +41,17 @@ TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-
 ## 特性
 
 **部署**
+- **两种安装模式**：快速模式一条命令全自动；自定义模式是勾选式向导（dialog / whiptail，支持鼠标点击，无图形库时退回文字界面），可选协议、节点名称与端口、协议选项、功能模块、订阅方式与域名，最后给出等效命令。每个选择都有对应参数，安装后可用同样的界面或 `tinybox set` 修改，失败自动回滚。
 - **默认双协议**：VLESS + Reality + Vision（TCP 443）与 Hysteria2（UDP 443，Salamander 混淆，自签证书通过 `pinSHA256` 固定）。
-- **可选协议**：TUIC v5、Shadowsocks-2022（适合 NAT 机与中转）、AnyTLS、VLESS-WS-TLS（配合 CDN，需要域名）。
+- **可选协议**：TUIC v5、Shadowsocks-2022（适合 NAT 机与中转）、AnyTLS、VLESS-WS-TLS（配合 CDN，需要域名）、VMess-WS（可选 TLS、CDN 优选地址与 Host）、VMess-WS-Argo（Cloudflare 临时或固定隧道，服务器无需开放端口）。
+- **反向代理**：配置域名后可让 Caddy 在一个 HTTPS 端口上同时提供订阅与 VLESS-WS / VMess-TLS 节点；Reality 占用 TCP 443 时自动建议 8443。
 - **Reality 目标自动优选**：从服务器实测候选站点的 TLS 1.3 + HTTP/2 握手耗时，选最快的；`tinybox sni` 随时重测与切换。
 - **环境自适应**：识别系统、包管理器、init（systemd / OpenRC）、架构、虚拟化类型（KVM / OpenVZ / LXC / incus / Docker）、内存、磁盘、IPv4 / IPv6、NAT、BBR 支持和已占用端口。
 - **低内存模式**：按内存自动设置 `GOMEMLIMIT` 和 systemd `MemoryMax`，适合 128 MB 起步的小内存机器。
 - **可还原的优化**：BBR + fq、按内存缩放的 TCP 缓冲区、小内存自动 swap、journald 限额、文件句柄上限；容器内自动跳过不允许的项目；`tinybox optimize --revert` 一键还原。
 
 **订阅**
+- **聚合与分协议订阅**：一个订阅包含全部节点，或每个协议单独一个订阅，也可同时提供；聚合订阅可自定义显示名称（`Content-Disposition` 文件名与 `profile-title`），订阅端口可指定或随机（50000 以上）。
 - **一个地址适配所有客户端**：`…/<token>/` 按 User-Agent 返回 Clash Meta / mihomo YAML、sing-box JSON 或 Base64；原有的固定文件地址继续可用。
 - **用量显示**：设置了配额或到期日的用户，订阅返回 `Subscription-Userinfo`，客户端可直接显示已用流量与到期时间。
 - **防扫描**：随机高位端口 + 128 位随机路径，未知路径一律 404；可选 IP 白名单（`tinybox sub-allow`）；配置域名后自动切换 HTTPS。
@@ -89,8 +91,10 @@ TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-
 | 端口跳跃 | 独立 nftables 表，重启后由服务启动前恢复 | 无 |
 | 多服务器聚合订阅 | 每小时拉取并缓存对方订阅 | 无 |
 | 升级回滚 | 升级前快照，失败自动恢复 | 无 |
+| 安装向导与设置修改 | dialog / whiptail 对话框，修改前快照，失败回滚 | 无（dialog 仅在使用时运行） |
+| Argo 隧道 | cloudflared，仅选择 Argo 节点时安装 | cloudflared 约 35 MB |
 
-刻意不做：Web 面板与数据库、十余种协议全量部署、常驻 nginx / cloudflared、按 IP 数限制设备。需要这些能力时，上述其他项目更合适。各项目的功能与常见问题整理见 [docs/comparison.md](docs/comparison.md)。
+刻意不做：Web 面板与数据库、十余种协议全量部署、常驻 nginx、按 IP 数限制设备。cloudflared 只在选择 Argo 节点时下载运行（约 35 MB 内存）。需要这些能力时，上述其他项目更合适。各项目的功能与常见问题整理见 [docs/comparison.md](docs/comparison.md)。
 
 ## 支持的系统
 
@@ -113,35 +117,186 @@ TinyBox 是一个纯 Bash 编写的 [sing-box](https://github.com/SagerNet/sing-
 | KVM / Xen / VMware / Hyper-V / 物理机 | 全部功能 |
 | OpenVZ / LXC / incus / Docker | 自动跳过不允许的优化项（如 swap、部分 sysctl） |
 
-## 一键安装
+## 安装模式
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/install.sh)
 ```
 
-非交互安装（适合批量部署）：
+在终端中运行时只问一次（15 秒内不输入即按快速模式继续）：
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Vesper36/tinybox/main/install.sh) \
-  --protocols reality,hy2 --name UK-Tiny --dns 1.1.1.1 --yes
+```text
+== TinyBox 1.2.0 ==
+  1) 快速模式（默认）：全自动检测并安装，无需回答问题
+  2) 自定义模式：向导选择协议、节点、功能模块、订阅与域名
+选择安装模式（15 秒后默认快速模式） [1]:
 ```
 
-也可以克隆仓库后本地运行：
+| 方式 | 命令 | 说明 |
+| --- | --- | --- |
+| 快速模式 | 直接回车，或加 `--quick` | 全自动，不提问 |
+| 自定义模式 | 选 2，或加 `--custom` | 6 步向导，需要交互终端 |
+| 脚本安装 | 加任意安装参数，如 `--protocols reality,hy2 --sub-port random` | 不提问，未指定的项目按快速模式处理；非交互环境（管道、cron、CI）一律按此方式 |
 
-```bash
-git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash install.sh
-```
+也可以克隆仓库后本地运行：`git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash install.sh`。
+
+分步说明见 [docs/quick-start.md](docs/quick-start.md)。
 
 安装位置：程序在 `/etc/tinybox/script`，配置与证书在 `/etc/tinybox`，命令为 `/usr/local/bin/tinybox`（别名 `tb`），日志在 `/var/log/tinybox.log`。
 
-## 快速上手
+### 快速模式
 
-1. 运行上面的一键安装命令，按提示选择协议与节点名称（直接回车使用默认值）。
-2. 安装结束后会显示每个节点的分享链接和订阅地址。
-3. 把 **Clash Meta / mihomo** 或 **通用 Base64** 订阅地址导入客户端即可使用。
-4. 之后输入 `tinybox` 或 `tb` 打开管理面板；`tinybox sub --qr` 随时查看链接与二维码。
+一条命令完成，适合绝大多数 VPS：
 
-更多细节见 [docs/quick-start.md](docs/quick-start.md)。
+- 检测系统、架构、虚拟化、内存、公网 IPv4 / IPv6、NAT、BBR 和已占用端口；
+- 启用 VLESS-Reality-Vision（TCP 443）与 Hysteria2（UDP 443），443 被占用时自动换端口；
+- 从本机实测候选站点，选握手最快的 TLS 1.3 + HTTP/2 站点作为 Reality 目标；
+- 应用可还原的系统优化（BBR、缓冲区、小内存 swap 等），内存 ≤ 1 GB 时自动启用低内存模式；
+- 生成聚合订阅，订阅端口随机（50000 以上的空闲端口），路径为 128 位随机串；
+- 唯一可能的提问：检测到 NAT 时询问商家分配的端口范围（无法自动检测）。
+
+重装时保留已有的密钥、端口、名称和订阅地址。
+
+### 自定义模式
+
+向导优先使用 `dialog`（未安装时自动安装，约 300 KB；支持空格勾选、方向键、Tab 切换按钮，终端支持时可直接用鼠标点击选项和按钮），其次 `whiptail`，都没有时使用编号输入的文字界面，步骤完全相同。可用 `TB_UI=dialog|whiptail|text` 指定。每一步都有「下一步」和「返回」。
+
+**第 1 步：勾选协议**
+
+```text
++-- 第 1/6 步：协议 ------------------------------
+| 空格勾选，回车下一步。可多选，低内存 VPS 建议 2-3 个
+|   [*] reality  VLESS-Reality-Vision   TCP，无需域名，推荐
+|   [*] hy2      Hysteria2              UDP，弱网高速，可端口跳跃
+|   [ ] tuic     TUIC v5                UDP，QUIC
+|   [ ] anytls   AnyTLS                 TCP，TLS 填充防指纹
+|   [ ] ss       Shadowsocks-2022       TCP/UDP，适合中转与 NAT
+|   [ ] ws       VLESS-WS-TLS (CDN)     需要域名，可套 CDN
+|   [*] vmess    VMess-WS               可选 TLS / CDN 优选
+|   [ ] argo     VMess-WS-Argo          Cloudflare 隧道，无需公网端口
+|                   < 下一步 >                 < 返回 >
++------------------------------------------------------------
+```
+
+**第 2 步：节点设置**（选中一项修改，完成后选「下一步」）
+
+```text
++-- 第 2/6 步：节点设置 ------------------------------
+|   next     >> 下一步
+|   name     名称前缀       LA
+|   reality  VLESS-Reality-Vision   LA-Reality | 端口 auto | SNI auto
+|   hy2      Hysteria2              LA-Hy2 | 端口 auto | obfs on | hop off
+|   vmess    VMess-WS               LA-VMess | 端口 auto | TLS off | /vmws
++------------------------------------------------------------
+
++-- VMess-WS ------------------------------
+|   done     << 完成
+|   name     节点名称         LA-VMess
+|   port     端口             auto        (数字 / auto / random)
+|   tls      TLS              off         (开启需要域名)
+|   path     WebSocket 路径   /vmws
+|   host     Host 头          off         (无 TLS 套 CDN 时填域名)
+|   cdn      CDN 优选地址     off         (如 www.visa.com.sg)
++------------------------------------------------------------
+```
+
+每个协议都可以改名称和端口（`auto` 智能选择：Reality / Hysteria2 优先 443，CDN 类协议用 Cloudflare 支持的端口；`random` 随机空闲端口）。协议专属选项：
+
+| 协议 | 选项 |
+| --- | --- |
+| Reality | 目标站点：自动选最快 / 现场测速后从列表选 / 自定义 |
+| Hysteria2 | Salamander 混淆开关、端口跳跃范围 |
+| Shadowsocks-2022 | 加密方式（aes-128-gcm / aes-256-gcm / chacha20-poly1305） |
+| VLESS-WS-TLS | WebSocket 路径、CDN 优选地址 |
+| VMess-WS | TLS 开关、路径、Host 头、CDN 优选地址 |
+| VMess-WS-Argo | 临时隧道 / 固定隧道（Token + 域名）、CDN 优选地址 |
+
+**第 3 步：功能模块**
+
+```text
++-- 第 3/6 步：功能模块 ------------------------------
+|   [*] optimize      系统优化（BBR、缓冲区、swap，可还原）
+|   [ ] users         多用户（独立凭据、配额、到期）
+|   [*] traffic       流量统计（nftables，无常驻进程）
+|   [*] watchdog      守护（每 5 分钟检查并自动重启）
+|   [ ] tg            Telegram 通知
+|   [ ] warp          WARP 分流（选择服务）
+|   [ ] unlockdns     解锁 DNS（指定服务走自定义解析）
+|   [*] blockbt       屏蔽 BT
+|   [*] blockprivate  屏蔽内网 IP
+|   [*] lowmem        低内存模式
+|   [ ] log           sing-box 日志
+|   [ ] suballow      订阅访问白名单
++------------------------------------------------------------
+```
+
+勾选后会继续询问该模块需要的内容：用户名、Bot Token 与 Chat ID、WARP 分流的服务、解锁 DNS 服务器与服务、低内存模式（自动 / 始终）、白名单网段。
+
+**第 4 步：订阅**
+
+```text
++-- 第 4/6 步：订阅 ------------------------------
+| 聚合：一个订阅包含全部节点；分开：每个协议一个订阅。可同时选择
+|   [*] aggregated  聚合订阅（全部节点）
+|   [*] separate    分协议订阅（每个协议单独一个）
++------------------------------------------------------------
+  订阅显示名称  [LA-Proxy]     客户端里的配置名（Clash 文件名 / profile-title）
+  订阅端口      [random]       数字，或 random（50000 以上的空闲端口）
+  合并其他服务器 []            其他 TinyBox 的订阅地址，可写成 前缀=地址
+```
+
+**第 5 步：域名与反向代理**（可跳过）
+
+```text
++-- 第 5/6 步：域名与反向代理 ------------------------------
+| 配置域名后：订阅改为 HTTPS，Hy2/TUIC 使用正式证书，可启用 VLESS-WS /
+| VMess-TLS，并可让 Caddy 反向代理 WS 节点与订阅共用一个端口。
+|                 < 配置域名 >              < 跳过 >
++------------------------------------------------------------
+  域名 -> 证书方式（acme.sh HTTP-01 / Cloudflare DNS API / Caddy）-> 邮箱
+  -> 是否启用反向代理 -> 反向代理端口（Reality 占用 TCP 443 时建议 8443）
+```
+
+**第 6 步：确认**：列出全部选择和**等效命令**，确认后开始安装；结束时显示每个节点的链接与二维码、聚合订阅和分协议订阅地址。
+
+```text
++-- 第 6/6 步：确认 ------------------------------
+| 协议:
+|   - VLESS-Reality-Vision   LA-Reality | 端口 auto | SNI auto
+|   - Hysteria2              LA-Hy2 | 端口 auto | obfs on | hop off
+|   - VMess-WS               LA-VMess | 端口 auto | TLS off | /vmws
+| 功能模块:  [x] 流量统计  [x] 守护  [x] 屏蔽 BT  [x] 低内存模式: auto
+| 订阅: both | 订阅显示名称: LA-Proxy | 端口: random
+| 等效命令（可用于脚本批量安装）：
+| bash <(curl -fsSL .../install.sh) --protocols reality,hy2,vmess --name LA
+|   --vmess-path /vmws --sub-mode both --sub-name LA-Proxy --sub-port random
+|                   < 开始安装 >               < 返回 >
++------------------------------------------------------------
+```
+
+### 所有选择都有对应参数
+
+向导里的每一项都可以写成参数，用于脚本批量安装；安装后用 `tinybox set` 修改，参数相同：
+
+| 分类 | 参数 |
+| --- | --- |
+| 协议 | `--protocols reality,hy2,tuic,anytls,ss,ws,vmess,argo` |
+| 节点 | `--name 前缀` `--node-name 协议=名称` `--port 协议=端口\|random\|auto`（可重复） |
+| 协议选项 | `--sni 域名\|auto` `--hy2-obfs on\|off` `--hop 起-止\|off` `--ss-method 方式` `--ws-path /路径` `--ws-cdn 地址\|off` |
+| VMess / Argo | `--vmess-tls on\|off` `--vmess-path /路径` `--vmess-host 域名\|off` `--vmess-cdn 地址\|off` `--argo temp\|fixed` `--argo-token T` `--argo-domain 域名` `--argo-cdn 地址\|off` |
+| 功能模块 | `--optimize [on\|off]` / `--no-optimize` `--users a,b` `--traffic on\|off` `--watchdog on\|off` `--tg-token T --tg-chat ID` / `--tg off` `--warp 服务列表\|off` `--unlock-dns 服务器\|off` `--unlock-services 服务列表` `--block-bt on\|off` `--block-private on\|off` `--low-mem auto\|on\|off` `--log [on\|off]` `--sub-allow 网段\|off` |
+| 订阅 | `--sub-mode aggregated\|separate\|both` `--sub-name 名称` `--sub-port 端口\|random` `--merge [前缀=]地址`（可重复） |
+| 域名 | `--domain 域名\|off` `--cert-method http\|cloudflare\|caddy` `--cf-token T` `--email E` `--redirect [on\|off]` `--reverse-proxy on\|off` `--proxy-port 端口` |
+| 其他 | `--dns 服务器` `--host 地址\|auto` `--nat-range 起-止\|off` `--regen` `--quick` / `--custom` `--yes` `--lang zh\|en` |
+
+全部选择保存在 `/etc/tinybox/tinybox.conf`，重装与升级时沿用。
+
+### 安装后修改
+
+- 面板第 19 项「设置向导」或 `tinybox config [protocols|nodes|modules|sub|domain|all]`：打开与安装时相同的界面，修改后只提交有变化的项目；
+- 命令行：`tinybox set 参数…`，例如 `tinybox set --sub-mode both --sub-name HK-Home --port tuic=random`。
+
+两种方式都会先建快照，然后重建配置、执行 `sing-box check` 并确认服务启动；任何一步失败都会自动恢复到修改前的快照。可以增删协议、改名称与端口、开关模块、切换聚合 / 分协议订阅、修改订阅名称与端口、设置或移除域名与反向代理。
 
 ## 管理面板
 
@@ -156,7 +311,7 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
     |_|  |_|_| |_|\__, |____/ \___/_/\_\
                    __/ |
                   |___/
-  v1.1.0  sing-box 1.14.10  |  代理服务 运行中  |  203.0.113.10
+  v1.2.0  sing-box 1.14.10  |  代理服务 运行中  |  203.0.113.10
   协议: reality,hy2,tuic,ss,anytls  |  用户: 3
 ------------------------------------------------------------
    1) 安装 / 重装
@@ -177,6 +332,7 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
   16) 用户管理（配额 / 到期）
   17) 流量 / 健康检查 / 通知
   18) 工具：Reality 目标 / 解锁 / WARP / 端口跳跃 / 聚合订阅 / 快照
+  19) 设置向导（协议 / 节点 / 模块 / 订阅 / 域名）
    0) 退出
 ------------------------------------------------------------
 ? 请选择:
@@ -186,7 +342,7 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 
 ```text
 == 运行状态 ==
-  TinyBox          1.1.0
+  TinyBox          1.2.0
   sing-box         1.14.10
   代理服务         运行中  up 2d 4h
   订阅服务         运行中 (busybox)
@@ -219,10 +375,12 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 
 | 命令 | 作用 |
 | --- | --- |
-| `tinybox install [选项]` | 安装或重装（保留已有密钥和端口） |
+| `tinybox install [--quick\|--custom\|选项]` | 安装或重装（保留已有密钥和端口），见 [安装模式](#安装模式) |
+| `tinybox config [protocols\|nodes\|modules\|sub\|domain\|all]` | 用向导界面修改设置（快照 + 失败回滚） |
+| `tinybox set 选项…` | 用参数修改设置，参数与安装相同（快照 + 失败回滚） |
 | `tinybox sub [--qr]` | 显示分享链接、订阅地址（可显示二维码） |
-| `tinybox add <协议> [端口]` / `remove <协议>` | 启用 / 停用协议：`reality` `hy2` `tuic` `ss` `anytls` `ws` |
-| `tinybox port <协议> <端口>` | 修改端口 |
+| `tinybox add <协议> [端口]` / `remove <协议>` | 启用 / 停用协议：`reality` `hy2` `tuic` `ss` `anytls` `ws` `vmess` `argo` |
+| `tinybox port <协议> <端口>\|random` | 修改端口 |
 | `tinybox rename <协议> <名称>` / `rename --prefix <前缀>` | 重命名单个节点 / 全部节点 |
 | `tinybox domain set <域名> [--method http\|cloudflare\|caddy]` | 配置域名与证书 |
 | `tinybox dns <服务器>` | 服务端 DNS：`local`、`1.1.1.1`、`https://…`、`tls://…` |
@@ -247,26 +405,7 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 | `tinybox backup [文件]` / `restore <文件>` | 备份 / 恢复 |
 | `tinybox uninstall [--yes] [--purge]` | 卸载 |
 
-安装选项：
-
-| 选项 | 说明 |
-| --- | --- |
-| `--protocols reality,hy2,tuic,ss,anytls,ws` | 启用的协议（默认 `reality,hy2`） |
-| `--name NAME` | 节点名称前缀（默认主机名），生成 `NAME-Reality`、`NAME-Hy2` 等 |
-| `--dns DNS` | 服务端 DNS |
-| `--sni HOST` | Reality 目标站点（默认自动探测支持 TLS 1.3 + H2 的站点） |
-| `--port proto=PORT` | 指定端口，可重复，如 `--port tuic=8443` |
-| `--nat-range 20000-20020` | NAT 机的外部端口范围 |
-| `--host HOST` | 覆盖链接中的地址 |
-| `--low-mem auto\|on\|off` | 低内存模式（默认 auto：内存 ≤ 1 GB 时启用） |
-| `--optimize` / `--no-optimize` | 是否应用系统优化（不指定时交互询问，`--yes` 时默认应用） |
-| `--block-bt 0\|1` / `--block-private 0\|1` | 屏蔽 BT / 内网地址（默认均为 1） |
-| `--hop 20000-20999` | 开启 Hysteria2 端口跳跃 |
-| `--no-traffic` | 不启用流量统计 |
-| `--log` | 开启 sing-box 日志 |
-| `--regen` | 重装时重新生成所有密钥 |
-| `--yes` | 非交互，全部使用默认值 |
-| `--lang zh\|en` | 界面语言 |
+安装与 `tinybox set` 的全部参数见 [所有选择都有对应参数](#所有选择都有对应参数)，或运行 `tinybox help`。
 
 ## 订阅与客户端
 
@@ -279,6 +418,9 @@ git clone https://github.com/Vesper36/tinybox.git && cd tinybox && sudo bash ins
 | `http(s)://HOST:PORT/<token>/clash.yaml` | Clash Verge Rev、mihomo、FlClash、Stash |
 | `http(s)://HOST:PORT/<token>/singbox.json` | sing-box 官方客户端（SFA / SFI / SFM，需 1.12 及以上） |
 | `http(s)://HOST:PORT/<token>/links.txt` | 明文链接，便于手动复制 |
+| `http(s)://HOST:PORT/<token>/<协议>/` | 分协议订阅（`--sub-mode separate` 或 `both`），如 `…/hy2/`，同样自动识别格式 |
+
+聚合订阅在客户端中显示的名称默认为节点前缀，可用 `--sub-name` 修改（订阅返回 `Content-Disposition` 文件名与 `Profile-Title`）；分协议订阅以节点名称命名。只选分协议订阅时，聚合地址不再提供。
 
 | 客户端 | 导入方法 |
 | --- | --- |
@@ -342,7 +484,7 @@ tinybox snapshot list
 tinybox snapshot restore 1
 ```
 
-从 1.0 升级时 UUID、密码、密钥、端口和订阅地址全部保持不变，客户端无需任何操作。
+从 1.0 / 1.1 升级时 UUID、密码、密钥、端口、节点名称和订阅地址全部保持不变，客户端无需任何操作；新增的设置按原有行为取默认值（聚合订阅、名称为节点前缀、Hysteria2 混淆开启）。
 
 ## 域名与 HTTPS
 
@@ -350,7 +492,8 @@ tinybox snapshot restore 1
 
 - 订阅改走 HTTPS（Caddy 提供服务，证书由 acme.sh 或 Caddy 自动续期）；
 - Hysteria2 / TUIC 改用正式证书，客户端不再需要 `insecure`；
-- 可启用 VLESS-WS-TLS，套 Cloudflare 等 CDN 使用（默认端口 2053，属于 Cloudflare 支持的 HTTPS 端口）。
+- 可启用 VLESS-WS-TLS、VMess-WS-TLS，套 Cloudflare 等 CDN 使用（默认端口 2053 等 Cloudflare 支持的 HTTPS 端口）；
+- 可开启反向代理：Caddy 在一个 HTTPS 端口上提供订阅，并把 WS 路径转发到只监听本机的 VLESS-WS / VMess 入站，节点与订阅共用同一个域名和端口。Reality 默认占用 TCP 443，两者不能共用同一个 TCP 端口，因此 Reality 在 443 时反向代理建议用 8443（同为 Cloudflare 支持的端口）；如果希望反向代理使用 443，先把 Reality 改到其他端口（`tinybox port reality 8443`）。
 
 ```bash
 # 域名 A/AAAA 记录指向本机，且 80 端口空闲
@@ -360,6 +503,8 @@ tinybox domain set example.com --method cloudflare --cf-token <API Token>
 # 启用 CDN 节点与 HTTP->HTTPS 跳转
 tinybox add ws
 tinybox domain redirect on
+# 反向代理：订阅、VLESS-WS 与 VMess-TLS 共用 8443
+tinybox set --reverse-proxy on --proxy-port 8443 --protocols reality,hy2,ws,vmess --vmess-tls on
 ```
 
 详见 [docs/domain-https.md](docs/domain-https.md)。

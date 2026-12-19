@@ -118,6 +118,9 @@ domain_setup() { # DOMAIN METHOD
 domain_remove() {
     [[ -n ${DOMAIN:-} ]] || { info "$(t nothing_to_do)"; return 0; }
     if proto_enabled ws; then proto_remove ws; fi
+    # VMess falls back to plain WebSocket and the reverse proxy goes with the certificate
+    [[ ${VMESS_TLS:-0} == 1 ]] && cfg_set VMESS_TLS 0
+    cfg_unset REVERSE_PROXY
     if [[ -x $(ACME_HOME)/acme.sh ]]; then
         "$(ACME_HOME)/acme.sh" --remove -d "$DOMAIN" --ecc --config-home "$(ACME_HOME)/data" >/dev/null 2>&1 || true
     fi

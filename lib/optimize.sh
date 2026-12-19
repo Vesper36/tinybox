@@ -277,7 +277,7 @@ ssh_menu() {
         warn "$(t ssh_menu_warn)"
         printf '  1) %s\n  2) %s\n  3) %s\n  0) %s\n' "$(t ssh_m_port)" "$(t ssh_m_keyonly)" "$(t ssh_m_revert)" "$(t back)"
         case $(ask "$(t choose)" 0) in
-            1) ssh_change_port || true; pause ;;
+            1) ssh_change_port '' || true; pause ;;
             2) ssh_key_only || true; pause ;;
             3) ssh_revert || true; pause ;;
             *) return 0 ;;

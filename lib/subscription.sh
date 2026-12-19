@@ -15,11 +15,12 @@ node_link() { # PROTO
             printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s\n' \
                 "$UUID" "$host" "$REALITY_PORT" "$REALITY_SNI" "$REALITY_PUBKEY" "$REALITY_SID" "$name" ;;
         hy2)
-            local pin='' hop=''
+            local pin='' hop='' obfs=''
             [[ $ins == 1 ]] && pin="&pinSHA256=${SELF_FP}"
             [[ -n ${HY2_HOP:-} ]] && hop="&mport=${HY2_HOP}"
-            printf 'hysteria2://%s@%s:%s/?sni=%s&obfs=salamander&obfs-password=%s&insecure=%s%s%s#%s\n' \
-                "$(urlencode "$HY2_PASS")" "$host" "$HY2_PORT" "$sni" "$(urlencode "$HY2_OBFS")" "$ins" "$pin" "$hop" "$name" ;;
+            hy2_obfs_on && obfs="&obfs=salamander&obfs-password=$(urlencode "$HY2_OBFS")"
+            printf 'hysteria2://%s@%s:%s/?sni=%s%s&insecure=%s%s%s#%s\n' \
+                "$(urlencode "$HY2_PASS")" "$host" "$HY2_PORT" "$sni" "$obfs" "$ins" "$pin" "$hop" "$name" ;;
         tuic)
             printf 'tuic://%s:%s@%s:%s?sni=%s&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=%s#%s\n' \
                 "$UUID" "$(urlencode "$TUIC_PASS")" "$host" "$TUIC_PORT" "$sni" "$ins" "$name" ;;
@@ -32,11 +33,40 @@ node_link() { # PROTO
             local addr=${WS_CDN_ADDR:-$DOMAIN}
             [[ $addr == *:* ]] && addr="[$addr]"
             printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%s#%s\n' \
-                "$UUID" "$addr" "$WS_PORT" "$DOMAIN" "$DOMAIN" "$(urlencode "${WS_PATH}?ed=2048")" "$name" ;;
+                "$UUID" "$addr" "$(proto_public_port ws)" "$DOMAIN" "$DOMAIN" "$(urlencode "${WS_PATH}?ed=2048")" "$name" ;;
+        vmess|argo)
+            printf 'vmess://%s\n' "$(vmess_json "$p" "$(proto_name "$p")" | tr -d '\n' | b64_encode)" ;;
     esac
 }
 
-all_links() { local p; for p in $(proto_list_enabled); do node_link "$p"; done; }
+hy2_obfs_on() { [[ ${HY2_OBFS_ON:-1} == 1 && -n ${HY2_OBFS:-} ]]; }
+
+# VMess endpoint as "ADDRESS PORT HOST_HEADER TLS(0|1) PATH"
+vmess_endpoint() { # vmess|argo
+    local addr host tls path
+    if [[ $1 == argo ]]; then
+        host=$(argo_host || true); addr=${ARGO_CDN_ADDR:-$host}; tls=1; path=$ARGO_PATH
+    else
+        path=$VMESS_PATH
+        if [[ ${VMESS_TLS:-0} == 1 ]]; then tls=1; host=$DOMAIN; addr=${VMESS_CDN_ADDR:-$DOMAIN}
+        else tls=0; host=${VMESS_HOST:-${DOMAIN:-}}; addr=${VMESS_CDN_ADDR:-$(plain_host)}; fi
+    fi
+    printf '%s %s %s %s %s' "$addr" "$(proto_public_port "$1")" "${host:--}" "$tls" "$path"
+}
+
+# v2rayN style VMess share object
+vmess_json() { # PROTO NAME
+    local addr port host tls path
+    read -r addr port host tls path <<<"$(vmess_endpoint "$1")"
+    [[ $host == - ]] && host=''
+    jq -nc --arg ps "$2" --arg add "$addr" --arg port "$port" --arg id "$UUID" --arg host "$host" \
+        --arg path "${path}?ed=2048" --arg tls "$([[ $tls == 1 ]] && echo tls)" \
+        '{v: "2", ps: $ps, add: $add, port: $port, id: $id, aid: "0", scy: "auto", net: "ws", type: "none",
+          host: $host, path: $path, tls: $tls, sni: (if $tls == "tls" then $host else "" end),
+          fp: (if $tls == "tls" then "chrome" else "" end)}'
+}
+
+all_links() { local p; for p in $(proto_list_served); do node_link "$p"; done; }
 
 # links for the owner's subscription: local nodes plus merged remote servers
 owner_links() { all_links; merge_links; }
@@ -74,10 +104,9 @@ EOF
     password: $(yq_str "$HY2_PASS")
     sni: $sni
     alpn: [h3]
-    obfs: salamander
-    obfs-password: $(yq_str "$HY2_OBFS")
     skip-cert-verify: $([[ $ins == 1 ]] && echo true || echo false)
 EOF
+            hy2_obfs_on && printf '    obfs: salamander\n    obfs-password: %s\n' "$(yq_str "$HY2_OBFS")"
             [[ $ins == 1 ]] && echo "    fingerprint: $SELF_FP"
             [[ -n ${HY2_HOP:-} ]] && printf '    ports: %s\n    hop-interval: 30\n' "$HY2_HOP"
         ;;
@@ -124,7 +153,7 @@ EOF
   - name: $name
     type: vless
     server: ${WS_CDN_ADDR:-$DOMAIN}
-    port: $WS_PORT
+    port: $(proto_public_port ws)
     uuid: $UUID
     udp: true
     tls: true
@@ -139,13 +168,36 @@ EOF
       early-data-header-name: Sec-WebSocket-Protocol
 EOF
         ;;
+        vmess|argo)
+            local addr port host tls path
+            read -r addr port host tls path <<<"$(vmess_endpoint "$p")"
+            [[ $host == - ]] && host=''
+            cat <<EOF
+  - name: $name
+    type: vmess
+    server: $addr
+    port: $port
+    uuid: $UUID
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: $([[ $tls == 1 ]] && echo true || echo false)
+    network: ws
+    ws-opts:
+      path: $(yq_str "$path")
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+EOF
+            [[ -n $host ]] && printf '      headers:\n        Host: %s\n' "$host"
+            if [[ $tls == 1 ]]; then printf '    servername: %s\n    client-fingerprint: chrome\n' "$host"; fi
+        ;;
     esac
     return 0
 }
 
 clash_config() { # [owner]
     local p proxies='' names='' extra
-    for p in $(proto_list_enabled); do
+    for p in $(proto_list_served); do
         proxies+=$(clash_proxy "$p")$'\n'
         names+="      - $(yq_str "$(proto_name "$p")")"$'\n'
     done
@@ -178,10 +230,11 @@ sb_client_outbound() { # PROTO
                   tls:{enabled:true, server_name:$sni, utls:{enabled:true, fingerprint:"chrome"},
                        reality:{enabled:true, public_key:$pbk, short_id:$sid}}}' ;;
         hy2)
-            jq -nc --arg tag "$tag" --arg s "$server" --argjson port "$HY2_PORT" --arg pw "$HY2_PASS" --arg obfs "$HY2_OBFS" \
+            jq -nc --arg tag "$tag" --arg s "$server" --argjson port "$HY2_PORT" --arg pw "$HY2_PASS" \
+                --arg obfs "$(hy2_obfs_on && printf '%s' "$HY2_OBFS")" \
                 --argjson tls "$tlsj" --arg hop "${HY2_HOP:-}" \
-                '{type:"hysteria2", tag:$tag, server:$s, server_port:$port, password:$pw,
-                  obfs:{type:"salamander", password:$obfs}, tls:$tls}
+                '{type:"hysteria2", tag:$tag, server:$s, server_port:$port, password:$pw, tls:$tls}
+                 + (if $obfs != "" then {obfs:{type:"salamander", password:$obfs}} else {} end)
                  + (if $hop != "" then {server_ports:[($hop | sub("-"; ":"))], hop_interval:"30s"} else {} end)' ;;
         anytls)
             jq -nc --arg tag "$tag" --arg s "$server" --argjson port "$ANYTLS_PORT" --arg pw "$ANYTLS_PASS" \
@@ -196,17 +249,27 @@ sb_client_outbound() { # PROTO
             jq -nc --arg tag "$tag" --arg s "$server" --argjson port "$SS_PORT" --arg m "$SS_METHOD" --arg pw "$SS_PASS" \
                 '{type:"shadowsocks", tag:$tag, server:$s, server_port:$port, method:$m, password:$pw}' ;;
         ws)
-            jq -nc --arg tag "$tag" --arg s "${WS_CDN_ADDR:-$DOMAIN}" --argjson port "$WS_PORT" --arg uuid "$UUID" \
+            jq -nc --arg tag "$tag" --arg s "${WS_CDN_ADDR:-$DOMAIN}" --argjson port "$(proto_public_port ws)" --arg uuid "$UUID" \
                 --arg d "$DOMAIN" --arg path "$WS_PATH" \
                 '{type:"vless", tag:$tag, server:$s, server_port:$port, uuid:$uuid,
                   tls:{enabled:true, server_name:$d, utls:{enabled:true, fingerprint:"chrome"}},
                   transport:{type:"ws", path:$path, headers:{Host:$d}, max_early_data:2048, early_data_header_name:"Sec-WebSocket-Protocol"}}' ;;
+        vmess|argo)
+            local addr port host tls path
+            read -r addr port host tls path <<<"$(vmess_endpoint "$p")"
+            [[ $host == - ]] && host=''
+            jq -nc --arg tag "$tag" --arg s "$addr" --argjson port "$port" --arg uuid "$UUID" --arg h "$host" \
+                --arg path "$path" --arg tls "$tls" \
+                '{type:"vmess", tag:$tag, server:$s, server_port:$port, uuid:$uuid, security:"auto", alter_id:0,
+                  transport:({type:"ws", path:$path, max_early_data:2048, early_data_header_name:"Sec-WebSocket-Protocol"}
+                             + (if $h != "" then {headers:{Host:$h}} else {} end))}
+                 + (if $tls == "1" then {tls:{enabled:true, server_name:$h, utls:{enabled:true, fingerprint:"chrome"}}} else {} end)' ;;
     esac
 }
 
 singbox_client_config() { # [owner]
     local p obs='[]' tags='[]' ob
-    for p in $(proto_list_enabled); do
+    for p in $(proto_list_served); do
         ob=$(sb_client_outbound "$p")
         obs=$(jq -c --argjson o "$ob" '. + [$o]' <<<"$obs")
         tags=$(jq -c --arg t "$(proto_name "$p")" '. + [$t]' <<<"$tags")
@@ -221,16 +284,36 @@ singbox_client_config() { # [owner]
 # ---------- files & server ----------
 sub_dir() { printf '%s/www/%s' "$TB_SUB_DIR" "${1:-$SUB_TOKEN}"; }
 
-# sub_write_files DIR [owner|user] [NAME] -> the four static formats plus the profile name for the auto URL
+# subscription presentation: aggregated (one URL with every node), separate (one URL per protocol) or both
+sub_mode() { case ${SUB_MODE:-aggregated} in separate|both) printf '%s' "$SUB_MODE" ;; *) printf aggregated ;; esac; }
+sub_has() { local m; m=$(sub_mode); [[ $m == both || $m == "$1" ]]; }
+# profile name clients show for the aggregated subscription
+sub_title() { local n=${SUB_NAME:-}; [[ -n $n ]] || n=$(node_prefix); printf '%s' "$n"; }
+
+# sub_write_files DIR [owner|user] TITLE -> the four static formats plus the profile name for the auto URL
 sub_write_files() {
-    local d=$1 kind=${2:-}
+    local d=$1 kind=${2:-} title=${3:-}
     mkdir -p "$d"
     if [[ $kind == owner ]]; then owner_links >"$d/links.txt"; else all_links >"$d/links.txt"; fi
     b64_encode <"$d/links.txt" >"$d/sub"
     clash_config "$kind" >"$d/clash.yaml"
     singbox_client_config "$kind" >"$d/singbox.json"
-    urlencode "$(node_prefix)${3:+-$3}" >"$d/.name"
-    chmod 755 "$d"; chmod 644 "$d"/* "$d/.name"
+    urlencode "$title" >"$d/.name"
+    printf '%s' "$title" | b64_encode >"$d/.title"
+    chmod 755 "$d"; chmod 644 "$d"/* "$d/.name" "$d/.title"
+}
+
+# sub_write_tree DIR owner|user [USER] -> aggregated files in DIR and/or one directory per protocol
+sub_write_tree() {
+    local d=$1 kind=$2 user=${3:-} p
+    mkdir -p "$d"; chmod 755 "$d"
+    sub_has aggregated && sub_write_files "$d" "$kind" "$(sub_title)${user:+-$user}"
+    if sub_has separate; then
+        for p in $(proto_list_served); do
+            ( PROTOCOLS=$p; sub_write_files "$d/$p" user "$(proto_name "$p")${user:+-$user}" )
+        done
+    fi
+    return 0
 }
 
 # switch the credential variables to one user (call inside a subshell)
@@ -250,9 +333,9 @@ sub_generate() {
     rm -rf "$new"
     mkdir -p "$new/cgi-bin" "$TB_SUB_DIR/info" "$www"
     printf '' >"$new/index.html"
-    sub_write_files "$new/$SUB_TOKEN" owner
+    sub_write_tree "$new/$SUB_TOKEN" owner
     for n in $(users_names served); do
-        ( user_env "$n" && [[ -n $PROTOCOLS ]] && sub_write_files "$new/$SUB_TOKEN" user "$n" ) || warn "$(t user_sub_fail "$n")"
+        ( user_env "$n" && [[ -n $PROTOCOLS ]] && sub_write_tree "$new/$SUB_TOKEN" user "$n" ) || warn "$(t user_sub_fail "$n")"
     done
     render_template "$TB_HOME/templates/sub/index.cgi" "ROOT=$www" "INFO=$TB_SUB_DIR/info" >"$new/cgi-bin/index.cgi"
     chmod 755 "$TB_SUB_DIR" "$new" "$new/cgi-bin" "$new/cgi-bin/index.cgi"
@@ -266,14 +349,19 @@ sub_generate() {
     rm -rf "$new"
     chmod 755 "$www"
     sub_userinfo_write
+    # Caddy sets the profile-name headers per subscription; refresh them when names or tokens changed
+    [[ ${SUB_BACKEND:-} == caddy ]] && caddy_refresh
     log INFO "subscription regenerated"
 }
 
-sub_base_url() { # [TOKEN]
-    local scheme=http host
-    if [[ -n ${DOMAIN:-} && ${CERT_READY:-0} == 1 ]]; then scheme=https; host=$DOMAIN
+sub_base_url() { # -> URL of the current credentials' subscription directory
+    local scheme=http host port=$SUB_PORT
+    if cert_ready; then scheme=https; host=$DOMAIN
     else host=$(link_host); fi
-    printf '%s://%s:%s/%s' "$scheme" "$host" "$SUB_PORT" "${1:-$SUB_TOKEN}"
+    # behind the reverse proxy the subscription shares the proxy port (the old port keeps working)
+    rp_on && port=$(rp_port)
+    if [[ $scheme == https && $port == 443 ]]; then printf 'https://%s/%s' "$host" "$SUB_TOKEN"
+    else printf '%s://%s:%s/%s' "$scheme" "$host" "$port" "$SUB_TOKEN"; fi
 }
 
 sub_backend() {
@@ -313,11 +401,38 @@ caddy_install() {
     ok "Caddy $ver $(t installed)"
 }
 
-caddy_write_config() {
-    local f=$TB_DIR/Caddyfile site tlsline='' redirect=''
-    mkdir -p "$TB_DIR/caddy-data"
-    if [[ -n ${DOMAIN:-} && ${CERT_READY:-0} == 1 ]]; then
+# Caddyfile lines that name each subscription (Content-Disposition / Profile-Title), one matcher per directory
+caddy_name_headers() {
+    local d rel i=0 files f
+    [[ -d $TB_SUB_DIR/www ]] || return 0
+    while IFS= read -r d; do
+        [[ -s $d/.name && -s $d/.title ]] || continue
+        rel=${d#"$TB_SUB_DIR/www"}
+        i=$((i + 1)); files="$rel/"
+        for f in sub clash.yaml singbox.json links.txt; do files+=" $rel/$f"; done
+        printf '\t@tbn%d path %s\n' "$i" "$files"
+        printf "\theader @tbn%d Content-Disposition \"attachment; filename*=UTF-8''%s\"\n" "$i" "$(<"$d/.name")"
+        printf '\theader @tbn%d Profile-Title "base64:%s"\n' "$i" "$(<"$d/.title")"
+    done < <(find "$TB_SUB_DIR/www" -mindepth 1 -maxdepth 2 -type d ! -name cgi-bin 2>/dev/null | sort)
+}
+
+# reverse proxy routes: WebSocket paths go to the loopback inbounds
+caddy_rp_routes() {
+    rp_on || return 0
+    if proto_enabled ws && proto_behind_rp ws; then
+        printf '\t@tbws path %s %s/*\n\treverse_proxy @tbws 127.0.0.1:%s\n' "$WS_PATH" "$WS_PATH" "$WS_PORT"
+    fi
+    if proto_enabled vmess && proto_behind_rp vmess; then
+        printf '\t@tbvm path %s %s/*\n\treverse_proxy @tbvm 127.0.0.1:%s\n' "$VMESS_PATH" "$VMESS_PATH" "$VMESS_PORT"
+    fi
+    return 0
+}
+
+caddy_render() {
+    local site tlsline='' redirect=''
+    if cert_ready; then
         site="https://${DOMAIN}:${SUB_PORT}"
+        rp_on && [[ $(rp_port) != "$SUB_PORT" ]] && site+=", https://${DOMAIN}:$(rp_port)"
         if [[ ${CERT_METHOD:-} == caddy ]]; then
             tlsline="tls ${ACME_EMAIL:-} {
 		issuer acme {
@@ -329,7 +444,7 @@ caddy_write_config() {
         fi
         if [[ ${DOMAIN_REDIRECT:-0} == 1 ]]; then
             redirect="http://${DOMAIN} {
-    redir https://${DOMAIN}:${SUB_PORT}{uri} permanent
+    redir https://${DOMAIN}:$(rp_on && rp_port || echo "$SUB_PORT"){uri} permanent
 }"
         fi
     else
@@ -337,12 +452,29 @@ caddy_write_config() {
     fi
     render_template "$TB_HOME/templates/Caddyfile" "SITE=$site" "ROOT=$TB_SUB_DIR/www" \
         "STORAGE=$TB_DIR/caddy-data" "TLS=$tlsline" "REDIRECT=$redirect" \
-        "AUTOHTTPS=$([[ ${CERT_METHOD:-} == caddy && -n ${DOMAIN:-} ]] && echo '' || echo 'auto_https disable_redirects')" >"$f"
+        "PROXY=$(caddy_rp_routes)" "NAMES=$(caddy_name_headers)" \
+        "AUTOHTTPS=$([[ ${CERT_METHOD:-} == caddy && -n ${DOMAIN:-} ]] && echo '' || echo 'auto_https disable_redirects')"
+}
+
+caddy_write_config() {
+    mkdir -p "$TB_DIR/caddy-data"
+    caddy_render >"$TB_DIR/Caddyfile"
+}
+
+# rewrite the Caddyfile and restart Caddy only when it changed
+caddy_refresh() {
+    local f=$TB_DIR/Caddyfile new
+    new=$(caddy_render)
+    [[ -f $f && $new == "$(<"$f")" ]] && return 0
+    mkdir -p "$TB_DIR/caddy-data"
+    printf '%s\n' "$new" >"$f"
+    if svc_exists "$SVC_SUB"; then svc_restart "$SVC_SUB" || warn "$(t sub_server_fail)"; fi
+    return 0
 }
 
 sub_server_setup() {
     local be exec
-    [[ -n ${SUB_PORT:-} ]] || cfg_set SUB_PORT "$(random_port tcp)"
+    [[ -n ${SUB_PORT:-} ]] || cfg_set SUB_PORT "$(random_port tcp 50000 65000)"
     be=$(sub_backend)
     if [[ $be == busybox ]] && busybox_httpd_ok; then
         sub_httpd_conf >"$TB_SUB_DIR/httpd.conf"
@@ -392,25 +524,51 @@ show_qr() { # TEXT
     if have qrencode; then qrencode -t ANSIUTF8 -m 1 "$1"; else info "$(t no_qrencode)"; fi
 }
 
+# subscription URLs of the current credentials (owner, or a user inside user_env)
+sub_urls_print() { # [--qr]
+    local qr=${1:-} base p
+    base=$(sub_base_url)
+    if sub_has aggregated; then
+        title "$(t sub_title) - $(sub_title)"
+        printf '  %s %s\n' "$(pad "$(t sub_auto)" 22)" "$base/"
+        printf '  %s %s\n' "$(pad "$(t sub_universal)" 22)" "$base/sub"
+        printf '  %-22s %s\n' "Clash Meta / mihomo" "$base/clash.yaml"
+        printf '  %-22s %s\n' "sing-box" "$base/singbox.json"
+        printf '  %s %s\n' "$(pad "$(t sub_plain)" 22)" "$base/links.txt"
+        [[ $qr == --qr ]] && { echo; show_qr "$base/"; }
+    fi
+    if sub_has separate; then
+        title "$(t sub_separate_title)"
+        for p in $(proto_list_served); do
+            printf '  %s %s\n' "$(pad "$(proto_name "$p")" 22)" "$base/$p/"
+            [[ $qr == --qr ]] && show_qr "$base/$p/"
+        done
+        printf '  %s%s%s\n' "$C_DIM" "$(t sub_separate_hint)" "$C_RESET"
+    fi
+    return 0
+}
+
+# port column of the node list ("443/tcp", "Argo 443", "8443/tcp via Caddy")
+node_port_str() {
+    local p=$1
+    if [[ $p == argo ]]; then printf 'Argo %s' "$(argo_host || echo '-')"
+    elif proto_behind_rp "$p"; then printf '%s/tcp (Caddy)' "$(rp_port)"
+    else printf '%s/%s' "$(proto_port "$p")" "$(proto_transport "$p")"; fi
+}
+
 show_nodes() { # [--qr]
-    local qr=${1:-} p link base
+    local qr=${1:-} p link
     title "$(t nodes_title)"
-    for p in $(proto_list_enabled); do
+    for p in $(proto_list_served); do
         link=$(node_link "$p")
         printf '%s%s%s  %s%s/%s%s\n' "$C_BOLD" "$(proto_name "$p")" "$C_RESET" "$C_DIM" "$(proto_label "$p")" \
-            "$(proto_port "$p")$( [[ $(proto_transport "$p") == udp ]] && echo /udp || echo /tcp )" "$C_RESET"
+            "$(node_port_str "$p")" "$C_RESET"
         printf '%s\n' "$link"
         [[ $qr == --qr ]] && show_qr "$link"
         echo
     done
-    base=$(sub_base_url)
-    title "$(t sub_title)"
-    printf '  %s %s\n' "$(pad "$(t sub_auto)" 22)" "$base/"
-    printf '  %s %s\n' "$(pad "$(t sub_universal)" 22)" "$base/sub"
-    printf '  %-22s %s\n' "Clash Meta / mihomo" "$base/clash.yaml"
-    printf '  %-22s %s\n' "sing-box" "$base/singbox.json"
-    printf '  %s %s\n' "$(pad "$(t sub_plain)" 22)" "$base/links.txt"
-    [[ $qr == --qr ]] && { echo; show_qr "$base/sub"; }
+    sub_urls_print "$qr"
     if [[ ${CERT_READY:-0} != 1 ]]; then echo; warn "$(t sub_http_note)"; fi
+    if proto_enabled argo && [[ ${ARGO_MODE:-temp} == temp ]]; then warn "$(t argo_temp_note)"; fi
     return 0
 }

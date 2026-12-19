@@ -5,8 +5,8 @@
 
 set -euo pipefail
 
-TB_VERSION=1.1.0
-TB_SCHEMA_VERSION=2
+TB_VERSION=1.2.0
+TB_SCHEMA_VERSION=3
 REPO_OWNER="Vesper36"
 REPO_NAME=tinybox
 
@@ -26,7 +26,7 @@ TB_HOME=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 export PATH="$TB_BIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 umask 022
 
-for _f in utils i18n env firewall optimize singbox protocols subscription users traffic watch unlock merge domain maintain panel; do
+for _f in utils i18n env firewall optimize singbox protocols subscription argo users traffic watch unlock merge domain settings tui wizard maintain panel; do
     # shellcheck disable=SC1090
     . "$TB_HOME/lib/$_f.sh"
 done
@@ -40,15 +40,17 @@ TinyBox $TB_VERSION - sing-box installer & panel
 Usage: tinybox [command] [options]      (no command opens the interactive panel; alias: tb)
 
 Install
-  install [--protocols reality,hy2,tuic,ss,anytls,ws] [--name NAME] [--dns DNS] [--sni SNI]
-          [--nat-range START-END] [--host HOST] [--port proto=PORT]... [--low-mem auto|on|off]
-          [--hop START-END] [--no-traffic] [--optimize|--no-optimize] [--block-bt 0|1]
-          [--block-private 0|1] [--log] [--regen] [--yes]
+  install                     quick mode: detects everything and installs (asks quick / custom in a terminal)
+  install --custom            custom mode: wizard (protocols, nodes, modules, subscription, domain)
+  install [OPTIONS]           scripted install; every wizard choice is an option (see "Options" below)
+  config [protocols|nodes|modules|sub|domain|all]
+                              change any setting with the wizard screens (snapshot + rollback)
+  set OPTIONS                 change settings from the command line (snapshot + rollback)
 Nodes & subscription
   sub | nodes [--qr]          show share links and subscription URLs (…/<token>/ picks the format by client)
-  add PROTO [PORT]            enable a protocol (reality hy2 tuic ss anytls ws)
+  add PROTO [PORT]            enable a protocol (reality hy2 tuic ss anytls ws vmess argo)
   remove PROTO                disable a protocol
-  port PROTO PORT             change the port of a protocol
+  port PROTO PORT|random      change the port of a protocol
   rename PROTO NAME           rename one node;  rename --prefix NAME  renames all
   rotate-token                new random subscription path
   regen-keys                  regenerate UUID, keys and passwords (old links stop working)
@@ -84,6 +86,23 @@ System
   backup [FILE] | restore FILE
   uninstall [--yes] [--purge]
   version | help
+
+Options (install and set)
+  Protocols   --protocols reality,hy2,tuic,anytls,ss,ws,vmess,argo
+              --port PROTO=PORT|random|auto   --node-name PROTO=NAME   --name PREFIX
+              --sni DOMAIN|auto   --hy2-obfs on|off   --hop START-END|off   --ss-method METHOD
+              --ws-path /PATH   --ws-cdn ADDR|off
+              --vmess-tls on|off   --vmess-path /PATH   --vmess-host HOST|off   --vmess-cdn ADDR|off
+              --argo temp|fixed   --argo-token TOKEN   --argo-domain HOST   --argo-cdn ADDR|off
+  Modules     --optimize [on|off] | --no-optimize   --users NAME,NAME   --traffic on|off
+              --watchdog on|off   --tg-token TOKEN --tg-chat ID | --tg off   --warp SERVICES|on|off
+              --unlock-dns SERVER|off --unlock-services LIST   --block-bt on|off   --block-private on|off
+              --low-mem auto|on|off   --log [on|off]   --sub-allow CIDR,..|off
+  Subscription --sub-mode aggregated|separate|both   --sub-name NAME   --sub-port PORT|random
+              --merge [PREFIX=]URL (repeatable)
+  Domain      --domain DOMAIN|off --cert-method http|cloudflare|caddy [--cf-token T] [--email E]
+              [--redirect [on|off]] --reverse-proxy on|off --proxy-port PORT
+  Other       --dns SERVER   --host HOST|auto   --nat-range START-END|off   --regen   --quick | --custom
 
 Global options: --yes (non-interactive), --lang zh|en
 EOF
@@ -121,10 +140,12 @@ main() {
     case $cmd in
         panel|menu) panel ;;
         install) cmd_install "$@" ;;
+        set) needs_install; cmd_set "$@" ;;
+        config|wizard) cmd_config "${1:-menu}" ;;
         sub|nodes|links) needs_install; show_nodes "${1:-}" ;;
         add) needs_install; [[ $# -ge 1 ]] || die "usage: tinybox add PROTO [PORT]"
              if [[ $(proto_alias "$1") == ws && ${CERT_READY:-0} != 1 ]]; then die "$(t ws_needs_domain)"; fi
-             proto_add "$1" "${2:-}"; apply_all; show_nodes ;;
+             proto_add "$1" "${2:-}"; rp_port_check; apply_all; show_nodes ;;
         remove|del) needs_install; [[ $# -ge 1 ]] || die "usage: tinybox remove PROTO"; proto_remove "$1"; apply_all ;;
         port) needs_install; [[ $# -ge 2 ]] || die "usage: tinybox port PROTO PORT"; proto_set_port "$1" "$2"; apply_all; show_nodes ;;
         rename)
@@ -182,7 +203,7 @@ main() {
         sub-allow) needs_install; cmd_sub_allow "${1:-}" ;;
         snapshot|snapshots) needs_install; cmd_snapshot "$@" ;;
         # internal hooks
-        _regen) needs_install; migrate; apply_all; sub_server_setup; tick_install ;;
+        _regen) needs_install; migrate; rebuild_all; tick_install ;;
         _tick) cmd_tick ;;
         _cert-reload) cert_reload ;;
         _acme-pre) if [[ ${SUB_BACKEND:-} == caddy ]] && port_in_use 80 tcp; then svc_stop "$SVC_SUB"; fi ;;

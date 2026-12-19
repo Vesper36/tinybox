@@ -8,6 +8,8 @@
 | Shadowsocks-2022 | TCP + UDP | 随机 | 结构简单、开销小，`2022-blake3-aes-128-gcm` | NAT 机、中转、落地 |
 | AnyTLS | TCP | 随机 | TLS 外壳 + 填充，弱化 TLS-in-TLS 流量特征；sing-box 1.12+ / mihomo 支持 | Reality 之外的 TCP 备选 |
 | VLESS + WS + TLS | TCP | 2053 | 可套 Cloudflare 等 CDN，IP 被墙时可救急 | 已有域名、需要 CDN |
+| VMess + WS | TCP | 8080 / 2053 | 可直连、加 TLS（需域名）或经 CDN；可设优选地址与 Host | 兼容老客户端、CDN 优选 |
+| VMess + WS + Argo | Cloudflare 隧道 | 无公网端口 | 经 cloudflared 隧道连接，服务器不开放端口，出口仍是本机 | 端口被封、无法开放端口的机器 |
 
 ## Reality
 
@@ -49,6 +51,24 @@
 - `tinybox domain cdn-addr <优选IP或域名>` 可设置客户端连接的 CDN 地址，Host 与 SNI 保持为你的域名。
 - 路径为随机生成，链接带 `?ed=2048` 启用 early data。
 
+## VMess-WS
+
+- `tinybox add vmess`，或 `--protocols ...,vmess`。
+- 无 TLS 时默认端口依次尝试 8080、8880、2052、2082、2086、2095（Cloudflare 代理的 HTTP 端口）；`--vmess-tls on`（需要域名证书）时依次尝试 2053、2083、2087、2096、8443。
+- `--vmess-path /路径` 设置 WebSocket 路径（默认随机），链接带 `?ed=2048` 启用 early data。
+- 套 CDN：`--vmess-cdn <优选IP或域名>` 设置客户端连接的地址；无 TLS 时 `--vmess-host <已接入 Cloudflare 的域名>` 设置 Host 头。
+- 开启反向代理后，带 TLS 的 VMess 改为只监听本机，由 Caddy 在反向代理端口终止 TLS（见 domain-https.md）。
+- 分享链接为 v2rayN 格式的 `vmess://`（base64 JSON），mihomo 与 sing-box 配置同步生成；多用户各自使用自己的 UUID。
+
+## VMess-WS-Argo（Cloudflare 隧道）
+
+- `tinybox add argo`，或 `--protocols ...,argo`。只在选择此节点时下载 cloudflared（约 40 MB 磁盘、约 35 MB 内存，低内存模式下限制为 48 MiB），取消节点时连同程序一起删除。
+- sing-box 新增一个只监听 `127.0.0.1` 的 VMess-WS 入站，cloudflared 把隧道流量转给它，服务器不需要开放任何端口；流量最终仍从本机出口。
+- **临时隧道**（默认，`--argo temp`）：无需 Cloudflare 账号，得到 `xxx.trycloudflare.com` 域名。cloudflared 重启后域名会变，定时任务会在 5 分钟内发现并更新订阅（可开启 Telegram 通知），客户端更新订阅即可。修改其他设置不会重启隧道。
+- **固定隧道**（`--argo fixed --argo-token <Token> --argo-domain <域名>`）：在 Cloudflare Zero Trust → Networks → Tunnels 创建隧道，复制 Token，并在 Public Hostname 中把你的域名指向 `http://localhost:<Argo 端口>`（端口见 `tinybox status` 或 `--port argo=端口` 指定）。
+- 客户端连接 `域名:443`（TLS），`--argo-cdn <优选IP或域名>` 可改用优选地址，SNI 与 Host 保持隧道域名。
+- 服务名 `tinybox-argo`，日志 `journalctl -u tinybox-argo`。
+
 ## 增删协议
 
 ```bash
@@ -59,4 +79,6 @@ tinybox remove tuic
 tinybox port hy2 8443
 ```
 
-至少需要保留一个协议。所有修改都会先用 `sing-box check` 校验，失败时保持原配置不变。
+至少需要保留一个协议。所有修改都会先用 `sing-box check` 校验，失败时保持原配置不变。也可以用 `tb config protocols`（勾选界面）或 `tinybox set --protocols ...` 一次调整多个协议，失败时自动回滚到修改前的快照。
+
+协议选项：`--hy2-obfs off` 关闭 Hysteria2 混淆，`--ss-method 2022-blake3-aes-256-gcm` 更换 Shadowsocks-2022 加密方式（会生成新密钥），`--ws-path /路径` 设置 VLESS-WS 路径。

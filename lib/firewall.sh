@@ -25,7 +25,7 @@ fw_save_iptables() {
     elif have service && [[ -f /etc/sysconfig/iptables ]]; then service iptables save >/dev/null 2>&1 || true
     elif [[ -d /etc/iptables ]]; then
         iptables-save >/etc/iptables/rules.v4 2>/dev/null || true
-        have ip6tables-save && ip6tables-save >/etc/iptables/rules.v6 2>/dev/null || true
+        if have ip6tables-save; then ip6tables-save >/etc/iptables/rules.v6 2>/dev/null || true; fi
     fi
 }
 
@@ -73,11 +73,26 @@ fw_close_all() {
     for e in ${FW_OPENED:-}; do fw_close "${e%/*}" "${e#*/}"; done
 }
 
-# open every port the current config needs
+# ports the current configuration needs: "PORT/PROTO" per line
+fw_wanted() {
+    local p tr
+    for p in $(proto_list_enabled); do
+        proto_exposed "$p" || continue
+        for tr in $(proto_transports "$p"); do printf '%s/%s\n' "$(proto_port "$p")" "$tr"; done
+    done
+    [[ -n ${SUB_PORT:-} ]] && printf '%s/tcp\n' "$SUB_PORT"
+    rp_on && printf '%s/tcp\n' "$(rp_port)"
+    if [[ -n ${DOMAIN:-} ]] && [[ ${DOMAIN_REDIRECT:-0} == 1 || ${CERT_METHOD:-} == caddy || ${CERT_METHOD:-} == http ]]; then echo 80/tcp; fi
+    return 0
+}
+
+# open every port the current config needs and close the ones TinyBox opened earlier that are no longer used
 fw_sync() {
-    local p
-    for p in $(proto_list_enabled); do fw_open "$(proto_port "$p")" "$(proto_transport "$p")"; done
-    [[ -n ${SUB_PORT:-} ]] && fw_open "$SUB_PORT" tcp
-    [[ ${DOMAIN_REDIRECT:-0} == 1 || ${CERT_METHOD:-} == caddy || ${CERT_METHOD:-} == http ]] && [[ -n ${DOMAIN:-} ]] && fw_open 80 tcp
+    local e want
+    want=" $(fw_wanted | sort -u | xargs) "
+    for e in $want; do fw_open "${e%/*}" "${e#*/}"; done
+    for e in ${FW_OPENED:-}; do
+        [[ $want == *" $e "* ]] || fw_close "${e%/*}" "${e#*/}"
+    done
     return 0
 }

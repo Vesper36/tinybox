@@ -1,4 +1,5 @@
-# VLESS + WebSocket + TLS, intended to sit behind a CDN (e.g. Cloudflare)
+# VLESS + WebSocket + TLS, intended to sit behind a CDN (e.g. Cloudflare).
+# With the reverse proxy on, Caddy terminates TLS and this inbound listens on loopback ($tls = "0").
 # Inputs: $users (array of {name, uuid})
 {
   type: "vless",
@@ -11,11 +12,8 @@
     path: $path,
     max_early_data: 2048,
     early_data_header_name: "Sec-WebSocket-Protocol"
-  },
-  tls: {
-    enabled: true,
-    server_name: $domain,
-    certificate_path: $cert,
-    key_path: $key
   }
 }
++ (if $tls == "1" then
+    { tls: { enabled: true, server_name: $domain, certificate_path: $cert, key_path: $key } }
+  else {} end)

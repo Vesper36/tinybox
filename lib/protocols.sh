@@ -1,10 +1,14 @@
 # shellcheck shell=bash
 # TinyBox - protocol registry, secrets, ports and server config generation.
 
-ALL_PROTOCOLS="reality hy2 tuic ss ws anytls"
+ALL_PROTOCOLS="reality hy2 tuic ss ws anytls vmess argo"
+# order used by pickers and the wizard
+PROTO_ORDER="reality hy2 tuic anytls ss ws vmess argo"
 SS_METHOD_DEFAULT=2022-blake3-aes-128-gcm
 REALITY_SNI_CANDIDATES="www.microsoft.com learn.microsoft.com www.apple.com addons.mozilla.org www.nvidia.com www.amd.com www.cloudflare.com www.tesla.com dl.google.com www.lovelive-anime.jp www.yahoo.co.jp swdist.apple.com"
 CDN_TLS_PORTS="2053 2083 2087 2096 8443"
+# HTTP ports Cloudflare proxies (VMess-WS without TLS behind the CDN)
+CDN_HTTP_PORTS="8080 8880 2052 2082 2086 2095"
 
 proto_valid() { [[ " $ALL_PROTOCOLS " == *" $1 "* ]]; }
 
@@ -16,29 +20,41 @@ proto_alias() { # normalise user input
         ss|ss2022|shadowsocks|shadowsocks2022|ss-2022) echo ss ;;
         ws|vless-ws|cdn|ws-tls) echo ws ;;
         anytls|any-tls) echo anytls ;;
+        vmess|vmess-ws|vmessws) echo vmess ;;
+        argo|vmess-argo|tunnel|cloudflared) echo argo ;;
         *) echo "$1" ;;
     esac
 }
 
 proto_var() { # PROTO -> variable prefix
-    case $1 in reality) echo REALITY ;; hy2) echo HY2 ;; tuic) echo TUIC ;; ss) echo SS ;; ws) echo WS ;; anytls) echo ANYTLS ;; esac
+    case $1 in reality) echo REALITY ;; hy2) echo HY2 ;; tuic) echo TUIC ;; ss) echo SS ;; ws) echo WS ;; anytls) echo ANYTLS ;; vmess) echo VMESS ;; argo) echo ARGO ;; esac
 }
 
 proto_label() {
     case $1 in
         reality) echo "VLESS-Reality-Vision" ;; hy2) echo "Hysteria2" ;; tuic) echo "TUIC v5" ;;
         ss) echo "Shadowsocks-2022" ;; ws) echo "VLESS-WS-TLS (CDN)" ;; anytls) echo "AnyTLS" ;;
+        vmess) echo "VMess-WS" ;; argo) echo "VMess-WS-Argo" ;;
     esac
 }
 
 proto_suffix() {
-    case $1 in reality) echo Reality ;; hy2) echo Hy2 ;; tuic) echo TUIC ;; ss) echo SS2022 ;; ws) echo CDN ;; anytls) echo AnyTLS ;; esac
+    case $1 in reality) echo Reality ;; hy2) echo Hy2 ;; tuic) echo TUIC ;; ss) echo SS2022 ;; ws) echo CDN ;; anytls) echo AnyTLS ;; vmess) echo VMess ;; argo) echo Argo ;; esac
 }
 
 proto_transport() { case $1 in hy2|tuic) echo udp ;; *) echo tcp ;; esac; }
 proto_transports() { case $1 in hy2|tuic) echo udp ;; ss) echo "tcp udp" ;; *) echo tcp ;; esac; }
 
 proto_list_enabled() { printf '%s' "${PROTOCOLS:-}" | tr ',' ' '; }
+# nodes that can be shared now (an Argo node without a tunnel hostname yet is left out)
+proto_list_served() {
+    local p out=''
+    for p in $(proto_list_enabled); do
+        if [[ $p == argo ]] && ! argo_host >/dev/null; then continue; fi
+        out+="$p "
+    done
+    printf '%s' "${out% }"
+}
 proto_enabled() { [[ " $(proto_list_enabled) " == *" $1 "* ]]; }
 
 proto_port() { local v; v="$(proto_var "$1")_PORT"; printf '%s' "${!v:-}"; }
@@ -61,6 +77,7 @@ port_conflict() { # PORT TRANSPORT EXCEPT_PROTO
         [[ $(proto_port "$p") == "$port" && " $(proto_transports "$p") " == *" $tr "* ]] && return 0
     done
     [[ $tr == tcp && ${SUB_PORT:-} == "$port" ]] && return 0
+    [[ $tr == tcp && $port == "$(rp_port)" ]] && return 0
     return 1
 }
 
@@ -76,8 +93,21 @@ port_usable() { # PORT PROTO -> free on the system for every transport the proto
     return 0
 }
 
+# random_proto_port PROTO -> a random free port for PROTO (NAT range when set)
+random_proto_port() {
+    local proto=$1 lo=20000 hi=60000 p i
+    if [[ -n ${NAT_RANGE:-} && $proto != argo ]]; then lo=${NAT_RANGE%-*}; hi=${NAT_RANGE#*-}; fi
+    for (( i = 0; i < 300; i++ )); do
+        p=$(( lo + ( (RANDOM << 15 | RANDOM) % (hi - lo + 1) ) ))
+        port_usable "$p" "$proto" && { printf '%s' "$p"; return 0; }
+    done
+    return 1
+}
+
 pick_port() { # PROTO
     local proto=$1 cand p i
+    # loopback-only listeners need no reachable port
+    if [[ $proto == argo ]] || proto_behind_rp "$proto"; then random_proto_port "$proto"; return; fi
     if [[ -n ${NAT_RANGE:-} ]]; then
         local lo=${NAT_RANGE%-*} hi=${NAT_RANGE#*-}
         for (( i = 0; i < 300; i++ )); do
@@ -90,6 +120,7 @@ pick_port() { # PROTO
     case $proto in
         reality|hy2) cand=443 ;;
         ws) cand=$CDN_TLS_PORTS ;;
+        vmess) if [[ ${VMESS_TLS:-0} == 1 ]]; then cand=$CDN_TLS_PORTS; else cand=$CDN_HTTP_PORTS; fi ;;
         *) cand='' ;;
     esac
     for p in $cand; do port_usable "$p" "$proto" && { printf '%s' "$p"; return 0; }; done
@@ -153,6 +184,21 @@ cert_paths() { # echoes "CERT KEY"
     fi
 }
 using_real_cert() { [[ $(cert_paths) != "$TB_CERT_DIR/self.crt"* ]]; }
+cert_ready() { [[ -n ${DOMAIN:-} && ${CERT_READY:-0} == 1 ]]; }
+
+# ---------- reverse proxy (Caddy in front of the WebSocket nodes and the subscription) ----------
+rp_on() { [[ ${REVERSE_PROXY:-0} == 1 ]] && cert_ready; }
+rp_port() { if rp_on; then printf '%s' "${PROXY_PORT:-443}"; fi; }
+# WebSocket nodes that Caddy terminates: VLESS-WS always, VMess-WS when it uses TLS
+proto_behind_rp() { rp_on && { [[ $1 == ws ]] || [[ $1 == vmess && ${VMESS_TLS:-0} == 1 ]]; }; }
+# port clients connect to
+proto_public_port() {
+    if [[ $1 == argo ]]; then echo 443
+    elif proto_behind_rp "$1"; then rp_port
+    else proto_port "$1"; fi
+}
+# listens on a public port of its own (firewall, NAT and status care about it)
+proto_exposed() { [[ $1 != argo ]] && ! proto_behind_rp "$1"; }
 
 ensure_secrets() {
     [[ -n ${UUID:-} ]] || cfg_set UUID "$(gen_uuid)"
@@ -191,7 +237,15 @@ proto_init() { # PROTO [PORT]
         ws)
             [[ -n ${DOMAIN:-} ]] || die "$(t ws_needs_domain)"
             [[ -n ${WS_PATH:-} ]] || cfg_set WS_PATH "/$(rand_hex 8)" ;;
+        vmess)
+            [[ -n ${VMESS_TLS:-} ]] || cfg_set VMESS_TLS 0
+            if [[ $VMESS_TLS == 1 ]] && ! cert_ready; then die "$(t vmess_tls_needs_domain)"; fi
+            [[ -n ${VMESS_PATH:-} ]] || cfg_set VMESS_PATH "/$(rand_hex 8)-vm" ;;
+        argo)
+            [[ -n ${ARGO_MODE:-} ]] || cfg_set ARGO_MODE temp
+            [[ -n ${ARGO_PATH:-} ]] || cfg_set ARGO_PATH "/$(rand_hex 8)-argo" ;;
     esac
+    case $port in auto) port='' ;; random) port=$(random_proto_port "$p") || die "$(t no_free_port)" ;; esac
     if [[ -n $port ]]; then
         is_port "$port" || die "invalid port: $port"
         port_usable "$port" "$p" || die "$(t port_busy "$port")"
@@ -233,14 +287,19 @@ proto_release() {
 
 proto_set_port() { # PROTO PORT
     local p old tr
+    local new=$2
     p=$(proto_alias "$1")
     proto_enabled "$p" || die "$(t proto_not_enabled "$p")"
-    is_port "$2" || die "invalid port: $2"
+    case $new in
+        random) new=$(random_proto_port "$p") || die "$(t no_free_port)" ;;
+        auto) cfg_unset "$(proto_var "$p")_PORT"; new=$(pick_port "$p") || die "$(t no_free_port)" ;;
+    esac
+    is_port "$new" || die "invalid port: $new"
     old=$(proto_port "$p")
-    [[ $old == "$2" ]] && return 0
-    port_usable "$2" "$p" || die "$(t port_busy "$2")"
+    [[ $old == "$new" ]] && return 0
+    port_usable "$new" "$p" || die "$(t port_busy "$new")"
     for tr in $(proto_transports "$p"); do fw_close "$old" "$tr"; done
-    cfg_set "$(proto_var "$p")_PORT" "$2"
+    cfg_set "$(proto_var "$p")_PORT" "$new"
 }
 
 proto_rename() { # PROTO NAME
@@ -254,25 +313,46 @@ proto_rename() { # PROTO NAME
 # ---------- server config ----------
 listen_addr() { [[ ${HAS_IPV6:-0} == 1 ]] && echo '::' || echo '0.0.0.0'; }
 
-dns_json() {
-    local d=${SERVER_DNS:-local} host path
+# dns_servers SPEC TAG -> JSON array with one DNS server (plus a bootstrap resolver when needed)
+dns_servers() {
+    local d=${1:-local} tag=$2 host path
     case $d in
-        local|system|'') jq -nc '{servers:[{type:"local",tag:"dns"}]}' ;;
+        local|system|'') jq -nc --arg t "$tag" '[{type:"local",tag:$t}]' ;;
         https://*)
             host=${d#https://}; path=/${host#*/}; host=${host%%/*}
             [[ $path == "/$host" ]] && path=/dns-query
             if [[ $host =~ ^[0-9.]+$ || $host == *:* ]]; then
-                jq -nc --arg h "$host" --arg p "$path" '{servers:[{type:"https",tag:"dns",server:$h,path:$p}]}'
+                jq -nc --arg t "$tag" --arg h "$host" --arg p "$path" '[{type:"https",tag:$t,server:$h,path:$p}]'
             else
-                jq -nc --arg h "$host" --arg p "$path" \
-                    '{servers:[{type:"https",tag:"dns",server:$h,path:$p,domain_resolver:"bootstrap"},{type:"local",tag:"bootstrap"}]}'
+                jq -nc --arg t "$tag" --arg h "$host" --arg p "$path" \
+                    '[{type:"https",tag:$t,server:$h,path:$p,domain_resolver:"bootstrap"},{type:"local",tag:"bootstrap"}]'
             fi ;;
         tls://*)
             host=${d#tls://}
-            jq -nc --arg h "$host" '{servers:[{type:"tls",tag:"dns",server:$h}]}' ;;
+            jq -nc --arg t "$tag" --arg h "$host" '[{type:"tls",tag:$t,server:$h}]' ;;
         *)
-            jq -nc --arg h "$d" '{servers:[{type:"udp",tag:"dns",server:$h}]}' ;;
+            jq -nc --arg t "$tag" --arg h "$d" '[{type:"udp",tag:$t,server:$h}]' ;;
     esac
+}
+
+# server DNS, plus the unlock resolver when one is set
+dns_json() {
+    local s
+    s=$(dns_servers "${SERVER_DNS:-local}" dns)
+    if [[ -n ${UNLOCK_DNS:-} ]]; then
+        s=$(jq -c --argjson u "$(dns_servers "$UNLOCK_DNS" unlock)" '. + $u | unique_by(.tag)' <<<"$s")
+    fi
+    jq -nc --argjson s "$s" '{servers: $s}'
+}
+
+# route rule: resolve the domains of the chosen services through the unlock resolver
+unlock_dns_rules_json() {
+    [[ -n ${UNLOCK_DNS:-} ]] || { echo '[]'; return 0; }
+    local svc
+    svc=$(printf '%s' "${UNLOCK_SERVICES:-netflix,disney}" | jq -Rc 'split(",") | map(select(length > 0))')
+    jq -c --argjson s "$svc" \
+        '([.[$s[]] // empty] | add // []) | if length > 0 then [{domain_suffix: unique, action: "resolve", server: "unlock"}] else [] end' \
+        "$TB_HOME/templates/rules/services.json"
 }
 
 # users_for PROTO -> JSON array of {name, uuid, password} for the owner and every enabled user
@@ -293,13 +373,24 @@ build_inbound() { # PROTO
     case $p in
         reality) jq -nc --arg listen "$listen" --arg port "$REALITY_PORT" --argjson users "$users" --arg sni "$REALITY_SNI" \
                     --arg private_key "$REALITY_PRIVKEY" --arg short_id "$REALITY_SID" -f "$tpl" ;;
-        hy2)     jq -nc --arg listen "$listen" --arg port "$HY2_PORT" --argjson users "$users" --arg obfs "$HY2_OBFS" \
+        hy2)     jq -nc --arg listen "$listen" --arg port "$HY2_PORT" --argjson users "$users" \
+                    --arg obfs "$([[ ${HY2_OBFS_ON:-1} == 1 ]] && printf '%s' "$HY2_OBFS")" \
                     --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
         tuic)    jq -nc --arg listen "$listen" --arg port "$TUIC_PORT" --argjson users "$users" \
                     --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
         ss)      jq -nc --arg listen "$listen" --arg port "$SS_PORT" --arg method "$SS_METHOD" --arg password "$SS_PASS" -f "$tpl" ;;
-        ws)      jq -nc --arg listen "$listen" --arg port "$WS_PORT" --argjson users "$users" --arg path "$WS_PATH" \
-                    --arg domain "$DOMAIN" --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
+        ws)      if proto_behind_rp ws; then listen=127.0.0.1; fi
+                 jq -nc --arg listen "$listen" --arg port "$WS_PORT" --argjson users "$users" --arg path "$WS_PATH" \
+                    --arg domain "$DOMAIN" --arg cert "$cert" --arg key "$key" \
+                    --arg tls "$(proto_behind_rp ws && echo 0 || echo 1)" -f "$tpl" ;;
+        vmess|argo)
+                 local tls=0 path=${VMESS_PATH:-} port=${VMESS_PORT:-} tag=vmess-ws
+                 if [[ $p == argo ]]; then listen=127.0.0.1; path=$ARGO_PATH; port=$ARGO_PORT; tag=vmess-argo
+                 elif proto_behind_rp vmess; then listen=127.0.0.1
+                 elif [[ ${VMESS_TLS:-0} == 1 ]]; then tls=1; fi
+                 jq -nc --arg listen "$listen" --arg port "$port" --argjson users "$users" --arg path "$path" \
+                    --arg tag "$tag" --arg tls "$tls" --arg domain "${DOMAIN:-}" --arg cert "$cert" --arg key "$key" \
+                    -f "$TB_HOME/templates/singbox/vmess.jq" ;;
         anytls)  jq -nc --arg listen "$listen" --arg port "$ANYTLS_PORT" --argjson users "$users" \
                     --arg cert "$cert" --arg key "$key" -f "$tpl" ;;
     esac
@@ -312,7 +403,7 @@ config_build() {
         inbounds=$(jq -c --argjson i "$ib" '. + [$i]' <<<"$inbounds")
         tags=$(jq -c --arg t "$(jq -r .tag <<<"$ib")" '. + [$t]' <<<"$tags")
     done
-    rules=$(jq -nc --argjson tags "$tags" '[{inbound:$tags, action:"sniff"}]')
+    rules=$(jq -nc --argjson tags "$tags" --argjson u "$(unlock_dns_rules_json)" '[{inbound:$tags, action:"sniff"}] + $u')
     if [[ ${BLOCK_BT:-1} == 1 ]]; then rules=$(jq -c '. + [{protocol:"bittorrent", action:"reject"}]' <<<"$rules"); fi
     if [[ ${BLOCK_PRIVATE:-1} == 1 ]]; then rules=$(jq -c '. + [{ip_is_private:true, action:"reject"}]' <<<"$rules"); fi
     local outbounds='[]' endpoints='[]'
@@ -346,13 +437,14 @@ apply_all() {
     nft_apply
     sb_write_service
     fw_sync
-    sub_generate
     core_restart || true
+    argo_sync || true
+    sub_generate
 }
 
 regen_keys() {
     local k
-    for k in UUID REALITY_PRIVKEY REALITY_PUBKEY REALITY_SID HY2_PASS HY2_OBFS TUIC_PASS SS_PASS WS_PATH ANYTLS_PASS SELF_SNI_DONE; do
+    for k in UUID REALITY_PRIVKEY REALITY_PUBKEY REALITY_SID HY2_PASS HY2_OBFS TUIC_PASS SS_PASS WS_PATH ANYTLS_PASS VMESS_PATH ARGO_PATH SELF_SNI_DONE; do
         cfg_unset "$k"
     done
     rm -f "$TB_CERT_DIR/self.crt" "$TB_CERT_DIR/self.key"

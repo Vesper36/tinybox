@@ -184,6 +184,7 @@ panel() {
         panel_item 16 "$(t m_users)"
         panel_item 17 "$(t m_monitor)"
         panel_item 18 "$(t m_tools)"
+        panel_item 19 "$(t m_config)"
         panel_item 0  "$(t m_exit)"
         hr
         sel=$(ask "$(t choose)" "")
@@ -206,6 +207,7 @@ panel() {
             16) need_installed && { ( menu_users ) || true; cfg_load; } ;;
             17) need_installed && { ( menu_monitor ) || true; cfg_load; } ;;
             18) need_installed && { ( menu_tools ) || true; cfg_load; } ;;
+            19) need_installed && { ( cmd_config menu ) || true; cfg_load; } ;;
             0|q|Q) exit 0 ;;
             '') ;;
             *) warn "$(t invalid_choice)"; sleep 1 ;;

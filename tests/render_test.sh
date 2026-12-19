@@ -13,7 +13,7 @@ export TB_DIR=$WORK/etc TB_LOG=$WORK/tinybox.log NO_COLOR=1
 TB_CONF=$TB_DIR/tinybox.conf TB_BIN=$TB_DIR/bin TB_SB=$TB_BIN/sing-box TB_SB_CONF=$TB_DIR/config.json
 TB_CERT_DIR=$TB_DIR/cert TB_SUB_DIR=$TB_DIR/sub TB_BACKUP_DIR=$TB_DIR/backup TB_HOME=$ROOT TB_VERSION=test
 TB_CMD=/bin/true TB_YES=1
-for f in utils i18n env firewall optimize singbox protocols subscription users traffic watch unlock merge domain maintain; do
+for f in utils i18n env firewall optimize singbox protocols subscription argo users traffic watch unlock merge domain settings tui wizard maintain; do
     # shellcheck disable=SC1090
     . "$ROOT/lib/$f.sh"
 done
@@ -307,6 +307,213 @@ render_template "$ROOT/templates/service/openrc.init" NAME=t DESC=x CMD=/bin/x A
     true
 }" >"$WORK/openrc2"
 check sh -n "$WORK/openrc2"
+
+# ---------------------------------------------------------------- 1.2 features
+# no network, services or downloads in the test sandbox
+argo_sync() { :; }; sb_write_service() { :; }; sub_server_setup() { :; }; fw_sync() { :; }
+users_save "$(jq '(.users[]) |= (.enabled = true | .reason = "")' <<<"$(users_db)")"
+
+# upgrade safety: a 1.1 configuration (no new keys) keeps names, URLs and the profile name
+for k in SUB_MODE SUB_NAME HY2_OBFS_ON; do cfg_unset "$k"; done
+sub_generate; d=$(sub_dir)
+check [ "$(cat "$d/.name")" = "$(urlencode "$(node_prefix)")" ]
+check [ -s "$d/sub" ] && check [ ! -e "$d/hy2" ]
+
+check grep -q 'obfs=salamander' "$d/links.txt"
+
+# VMess-WS without TLS: CDN HTTP port, inbound, link, mihomo, sing-box
+proto_add vmess
+check [ "$VMESS_PORT" = 8080 ]
+config_build
+check jq -e '.inbounds[] | select(.tag == "vmess-ws") | (.tls == null) and .transport.type == "ws" and (.users | length == 3)' "$TB_SB_CONF" >/dev/null
+vm=$(node_link vmess | sed 's#^vmess://##' | base64 -d)
+# shellcheck disable=SC2016
+check jq -e --arg p "$VMESS_PORT" '.port == $p and .net == "ws" and .tls == "" and .add == "203.0.113.10" and (.path | endswith("?ed=2048"))' <<<"$vm" >/dev/null
+cfg_set VMESS_CDN_ADDR www.visa.com.sg; cfg_set VMESS_HOST cdn.example.com
+vm=$(node_link vmess | sed 's#^vmess://##' | base64 -d)
+check jq -e '.add == "www.visa.com.sg" and .host == "cdn.example.com"' <<<"$vm" >/dev/null
+cfg_unset VMESS_CDN_ADDR; cfg_unset VMESS_HOST
+
+# Argo: loopback inbound, left out of links until the tunnel has a hostname, then TLS on 443
+cfg_unset ARGO_HOST
+proto_add argo
+config_build
+check jq -e '.inbounds[] | select(.tag == "vmess-argo") | .listen == "127.0.0.1" and (.tls == null)' "$TB_SB_CONF" >/dev/null
+check [ "$(all_links | grep -c '#\|^vmess://')" -eq "$(proto_list_served | wc -w)" ]
+check [ "$(proto_list_served | grep -c argo)" = 0 ]
+cfg_set ARGO_HOST abc-def.trycloudflare.com
+vm=$(node_link argo | sed 's#^vmess://##' | base64 -d)
+check jq -e '.add == "abc-def.trycloudflare.com" and .port == "443" and .tls == "tls" and .sni == "abc-def.trycloudflare.com"' <<<"$vm" >/dev/null
+cfg_set ARGO_CDN_ADDR www.visa.com.sg
+check jq -e '.add == "www.visa.com.sg" and .host == "abc-def.trycloudflare.com"' <(node_link argo | sed 's#^vmess://##' | base64 -d) >/dev/null
+cfg_unset ARGO_CDN_ADDR
+check [ -z "$(fw_wanted | grep "^$ARGO_PORT/")" ]
+# argo hostname from the cloudflared log
+printf '2026 INF |  https://new-host-1.trycloudflare.com  |\n' >"$(argo_log)"
+check argo_refresh_host 0
+check [ "$ARGO_HOST" = new-host-1.trycloudflare.com ]
+check fails argo_refresh_host 0
+sub_generate; d=$(sub_dir)
+check grep -q '^vmess://' "$d/links.txt"
+check [ "$(grep -c 'type: vmess' "$d/clash.yaml")" = 2 ]
+check jq -e '[.outbounds[] | select(.type == "vmess")] | length == 2' "$d/singbox.json" >/dev/null
+if [[ -x $TB_SB ]]; then check "$TB_SB" check -c "$TB_SB_CONF"; check "$TB_SB" check -c "$d/singbox.json"; fi
+if python3 -c 'import yaml' 2>/dev/null; then
+    check python3 -c 'import sys,yaml; c=yaml.safe_load(open(sys.argv[1])); v=[p for p in c["proxies"] if p["type"]=="vmess"]; assert len(v)==2 and v[1]["tls"] is True and v[1]["ws-opts"]["headers"]["Host"]' "$d/clash.yaml"
+fi
+
+# Hysteria2 without obfuscation
+cfg_set HY2_OBFS_ON 0
+config_build; sub_generate; d=$(sub_dir)
+check jq -e '.inbounds[] | select(.tag == "hy2") | has("obfs") | not' "$TB_SB_CONF" >/dev/null
+check [ "$(grep -c 'obfs' "$d/links.txt")" = 0 ]
+check [ "$(grep -c 'obfs' "$d/clash.yaml")" = 0 ]
+check jq -e '[.outbounds[] | select(.type == "hysteria2") | has("obfs")] | any | not' "$d/singbox.json" >/dev/null
+cfg_set HY2_OBFS_ON 1
+
+# separate subscriptions with a custom profile name; CGI serves /<token>/<protocol>/
+cfg_set SUB_MODE both; cfg_set SUB_NAME "My-Sub"
+sub_generate; d=$(sub_dir)
+check [ "$(cat "$d/.name")" = My-Sub ]
+check [ "$(base64 -d <"$d/hy2/.title")" = "$(proto_name hy2)" ]
+check [ "$(wc -l <"$d/hy2/links.txt")" = 1 ]
+check grep -q '^hysteria2://' "$d/hy2/links.txt"
+check grep -q '^Profile-Title: base64:TXktU3Vi' <(cgi "/$SUB_TOKEN/" 'clash-verge/v2' | tr -d '\r')
+check grep -q "^Content-Disposition: attachment; filename\*=UTF-8''My-Sub" <(cgi "/$SUB_TOKEN/" 'clash-verge/v2' | tr -d '\r')
+check grep -q '^proxies:' <(cgi "/$SUB_TOKEN/hy2/" 'mihomo/1.19')
+check grep -q 'type: hysteria2' <(cgi "/$SUB_TOKEN/hy2/" 'mihomo/1.19')
+check grep -q '^hysteria2://' <(cgi "/$SUB_TOKEN/hy2/" 'curl/8' | tail -n1 | base64 -d)
+check grep -q '404' <(cgi "/$SUB_TOKEN/../" 'curl/8')
+check grep -q '404' <(cgi "/$SUB_TOKEN/nope/" 'curl/8')
+check [ -s "$(sub_dir "$atok")/vmess/sub" ]
+check [ ! -e "$(sub_dir "$atok")/ss" ]
+cfg_set SUB_MODE separate
+sub_generate; d=$(sub_dir)
+check [ ! -e "$d/sub" ] && check [ -s "$d/reality/sub" ]
+check grep -q '404' <(cgi "/$SUB_TOKEN/" 'curl/8')
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$d/vmess/singbox.json"
+cfg_set SUB_MODE aggregated
+sub_generate
+
+# Caddy names every subscription
+SUB_BACKEND=caddy
+caddy_write_config
+check grep -q "Content-Disposition \"attachment; filename\*=UTF-8''My-Sub\"" "$TB_DIR/Caddyfile"
+check grep -q 'Profile-Title "base64:TXktU3Vi"' "$TB_DIR/Caddyfile"
+SUB_BACKEND=busybox
+
+# unlock DNS: second resolver and a resolve rule for the chosen services
+cfg_set UNLOCK_DNS https://dns.example.net/dns-query; cfg_set UNLOCK_SERVICES netflix,disney
+config_build
+check jq -e '[.dns.servers[].tag] | index("unlock") and index("bootstrap")' "$TB_SB_CONF" >/dev/null
+check jq -e '[.route.rules[] | select(.action == "resolve" and .server == "unlock") | .domain_suffix | index("netflix.com")] | length == 1' "$TB_SB_CONF" >/dev/null
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$TB_SB_CONF"
+cfg_unset UNLOCK_DNS
+
+# domain + reverse proxy: WS nodes on loopback behind Caddy, one public port, subscription on it too
+cfg_set DOMAIN example.com; cfg_set CERT_READY 1; cfg_set CERT_METHOD http
+cfg_set DOMAIN_CERT "$TB_CERT_DIR/example.com.crt"; cfg_set DOMAIN_KEY "$TB_CERT_DIR/example.com.key"
+proto_add ws; cfg_set VMESS_TLS 1
+cfg_set REVERSE_PROXY 1; cfg_set PROXY_PORT 8443
+config_build
+check jq -e '.inbounds[] | select(.tag == "vless-ws") | .listen == "127.0.0.1" and (.tls == null)' "$TB_SB_CONF" >/dev/null
+check jq -e '.inbounds[] | select(.tag == "vmess-ws") | .listen == "127.0.0.1" and (.tls == null)' "$TB_SB_CONF" >/dev/null
+check grep -q '@example.com:8443?.*type=ws' <(node_link ws)
+check jq -e '.port == "8443" and .tls == "tls" and .add == "example.com"' <(node_link vmess | sed 's#^vmess://##' | base64 -d) >/dev/null
+check [ "$(sub_base_url)" = "https://example.com:8443/$SUB_TOKEN" ]
+caddy_write_config
+check grep -q "^https://example.com:34567, https://example.com:8443 {" "$TB_DIR/Caddyfile"
+check grep -q "reverse_proxy @tbws 127.0.0.1:$WS_PORT" "$TB_DIR/Caddyfile"
+check grep -q "reverse_proxy @tbvm 127.0.0.1:$VMESS_PORT" "$TB_DIR/Caddyfile"
+check grep -qx '8443/tcp' <(fw_wanted)
+check [ -z "$(fw_wanted | grep -x "$WS_PORT/tcp")" ]
+check fails port_usable 8443 anytls
+[[ -x $TB_SB ]] && check "$TB_SB" check -c "$TB_SB_CONF"
+if have caddy; then check caddy validate --config "$TB_DIR/Caddyfile" --adapter caddyfile; fi
+cfg_set PROXY_PORT 443
+check [ "$(sub_base_url)" = "https://example.com/$SUB_TOKEN" ]
+check fails rp_port_check
+cfg_set PROXY_PORT 8443
+cfg_set REVERSE_PROXY 0; cfg_set VMESS_TLS 0
+check jq -e '.inbounds[] | select(.tag == "vless-ws") | .tls.enabled' <(config_build; cat "$TB_SB_CONF") >/dev/null
+proto_remove ws
+for k in DOMAIN CERT_READY CERT_METHOD DOMAIN_CERT DOMAIN_KEY; do cfg_unset "$k"; done
+
+# options: parse, validate, print back as the same command line
+settings_reset
+settings_parse --protocols reality,hy2,vmess,argo --port vmess=random --node-name argo=My-Argo --sub-mode both \
+    --sub-name 'Tiny Sub' --sub-port random --warp openai,netflix --unlock-dns 1.1.1.1 --hy2-obfs off --log \
+    --optimize off --merge US=http://203.0.113.5:1234/abc --argo temp --ws-path ws1
+check [ "${OPT[port:vmess]}" = random ] && check [ "${OPT[name:argo]}" = My-Argo ] && check [ "${OPT[log]}" = on ]
+check [ "${OPT[ws-path]}" = /ws1 ] && check [ "${OPT[optimize]}" = off ] && check [ "${OPT[merge]}" = $'US=http://203.0.113.5:1234/abc\n' ]
+settings_to_args; args=("${OPT_ARGS[@]}")
+declare -A before=(); for k in "${!OPT[@]}"; do before[$k]=${OPT[$k]}; done
+settings_reset; settings_parse "${args[@]}"
+same=1; for k in "${!before[@]}"; do [[ ${OPT[$k]:-} == "${before[$k]}" ]] || same=0; done
+check [ "$same" = 1 ] && check [ "${#OPT[@]}" = "${#before[@]}" ]
+check grep -qF -- "--tg-token ***" <(settings_reset; settings_parse --tg-token 1:abc --tg-chat 5; settings_cmdline)
+for bad in "--sub-mode x" "--port vmess=abc" "--port foo=1" "--hop 1-x" "--warp nope" "--users default" "--argo x" \
+           "--domain bad_domain" "--sub-port 70000" "--bogus 1" "--protocols" "--hy2-obfs maybe"; do
+    # shellcheck disable=SC2086
+    check fails settings_parse $bad
+done
+
+# tinybox set: applies, rebuilds and keeps the result; a failing change rolls back to the snapshot
+mkdir -p "$TB_DIR/script"
+cmd_set --sub-mode separate --sub-name Set-Name --node-name hy2=Fast-Hy2 --port tuic=random --sub-port random \
+    --users carol --unlock-dns 9.9.9.9 --hy2-obfs off >/dev/null
+check [ "$SUB_MODE" = separate ] && check [ "$SUB_NAME" = Set-Name ] && check [ "$HY2_NAME" = Fast-Hy2 ]
+check [ "$SUB_PORT" -ge 50000 ] && check user_exists carol && check [ "$UNLOCK_DNS" = 9.9.9.9 ]
+check [ -s "$(sub_dir)/hy2/sub" ] && check [ "$(base64 -d <"$(sub_dir)/hy2/.title")" = Fast-Hy2 ]
+check jq -e '.inbounds[] | select(.tag == "hy2") | has("obfs") | not' "$TB_SB_CONF" >/dev/null
+sp=$SUB_PORT; tp=$TUIC_PORT
+check fails cmd_set --sub-mode aggregated --reality-bogus 1
+check fails cmd_set --sub-mode aggregated --protocols ws,vmess --vmess-tls on
+cfg_load
+check [ "$SUB_MODE" = separate ] && check [ "$SUB_PORT" = "$sp" ] && check [ "$TUIC_PORT" = "$tp" ]
+check [ "$(proto_list_enabled | wc -w)" -ge 3 ]
+cmd_set --sub-mode aggregated --unlock-dns off --hy2-obfs on >/dev/null
+
+# the wizard through the text dialogs (same screens as dialog / whiptail)
+TB_UI=text
+wz_out=$(
+    # a first installation: no configuration, no users
+    for v in $CFG_KEYS; do unset "$v"; done
+    # shellcheck disable=SC2317
+    users_count() { echo 0; }
+    TB_YES=0
+    settings_reset
+    # 1 protocols: tick vmess (7), next | 2 nodes: back, protocols next, nodes: vmess (5) -> name, port, done, next
+    # 3 modules: untick optimize (1), next, low-mem menu default | 4 sub: tick separate, name, port, no merge
+    # 5 domain: no | 6 summary: yes
+    wizard_install >/dev/null 2>"$WORK/wizard.err" <<'IN'
+7
+
+b
+
+5
+2
+My-VM
+3
+28080
+1
+1
+1
+
+
+2
+
+Tiny Sub
+random
+
+n
+y
+IN
+    printf '%s|' "${OPT[protocols]}" "${OPT[name:vmess]}" "${OPT[port:vmess]}" "${OPT[optimize]}" "${OPT[low-mem]}" \
+        "${OPT[sub-mode]}" "${OPT[sub-name]}" "${OPT[sub-port]}" "${OPT[domain]}"
+) || { cp "$WORK/wizard.err" /tmp/wizard.err; tail -n 5 "$WORK/wizard.err"; }
+check [ "$wz_out" = "reality,hy2,vmess|My-VM|28080|off|auto|both|Tiny-Sub|random|off|" ] || echo "wizard: $wz_out"
+unset TB_UI
 
 # i18n: every key used in the code exists in both languages
 # shellcheck disable=SC2016

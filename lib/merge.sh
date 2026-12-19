@@ -16,7 +16,7 @@ merge_base() {
     printf '%s' "$u"
 }
 
-merge_entries() { [[ -s $(merge_file) ]] && grep -v '^[[:space:]]*$' "$(merge_file)" || true; }
+merge_entries() { if [[ -s $(merge_file) ]]; then grep -v '^[[:space:]]*$' "$(merge_file)" || true; fi; }
 
 # fetch one remote into DIR; returns 1 when nothing usable came back
 merge_fetch() { # BASE PREFIX DIR
@@ -102,7 +102,7 @@ merge_sb_outbounds() {
 
 local_tags_json() {
     local p
-    for p in $(proto_list_enabled); do proto_name "$p"; echo; done | jq -Rsc 'split("\n") | map(select(length > 0))'
+    for p in $(proto_list_served); do proto_name "$p"; echo; done | jq -Rsc 'split("\n") | map(select(length > 0))'
 }
 
 merge_add() { # URL [--prefix P]

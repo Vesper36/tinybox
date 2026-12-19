@@ -122,6 +122,10 @@ health_check() { # [quiet]
         svc_restart "$SVC_SUB" >/dev/null 2>&1 || true
         msgs+=("$(t h_sub_restarted)"); bad=1
     fi
+    if argo_wanted && svc_exists "$SVC_ARGO" && ! svc_active "$SVC_ARGO"; then
+        svc_restart "$SVC_ARGO" >/dev/null 2>&1 || true
+        msgs+=("$(t h_argo_restarted)"); bad=1
+    fi
     if [[ $bad == 1 ]]; then
         notify_event down "$(printf '%s; ' "${msgs[@]}")"
         [[ -n $quiet ]] || { for m in "${msgs[@]}"; do warn "$m"; done; }
@@ -198,6 +202,11 @@ cmd_tick() {
         state_set merge_at "$now"
         merge_refresh quiet && changed=1
     fi
+    # a temporary Argo tunnel gets a new hostname whenever cloudflared restarts
+    if argo_wanted && argo_refresh_host 0; then
+        notify_event down "$(t argo_host_changed "$ARGO_HOST")"
+        [[ $changed == 1 ]] || sub_generate
+    fi
     if [[ $changed == 1 ]]; then
         config_build && sub_generate
         if [[ ${CORE_STOPPED:-0} != 1 ]] && sb_check_config; then
@@ -208,8 +217,8 @@ cmd_tick() {
     else
         sub_userinfo_write
     fi
-    # "tinybox stop" pauses the watchdog until "tinybox start"
-    [[ ${CORE_STOPPED:-0} == 1 ]] || health_check quiet || true
+    # "tinybox stop" pauses the watchdog until "tinybox start"; the watchdog module can be switched off
+    [[ ${CORE_STOPPED:-0} == 1 || ${WATCHDOG:-on} == off ]] || health_check quiet || true
     cert_check || true
     report_check || true
 }

@@ -14,6 +14,19 @@
 
 根路径返回空页面，错误路径返回 404，不提供目录列表。原有的四个固定文件地址保持不变。
 
+## 聚合与分协议订阅
+
+| 方式 | 参数 | 地址 |
+| --- | --- | --- |
+| 聚合（默认） | `--sub-mode aggregated` | `…/<token>/` 与 `sub`、`clash.yaml`、`singbox.json`、`links.txt`，包含全部节点（以及合并的其他服务器） |
+| 分协议 | `--sub-mode separate` | `…/<token>/<协议>/`，如 `…/hy2/`、`…/vmess/`，每个只含一个节点，同样有四种文件 |
+| 两者都要 | `--sub-mode both` | 以上全部 |
+
+- 显示名称：聚合订阅默认显示节点前缀，`--sub-name 名称` 可修改。自动识别地址返回 `Content-Disposition: attachment; filename*=UTF-8''名称` 与 `Profile-Title: base64:...`，Clash Verge Rev、mihomo 系、Hiddify 等客户端会用它作为配置名；Caddy 模式下固定文件地址也带这两个头。分协议订阅以节点名称命名，用户订阅名称后加 `-用户名`。
+- 订阅端口：`--sub-port 端口` 指定，`--sub-port random` 随机选择 50000 以上的空闲端口（新安装默认也是如此）。修改端口后旧端口立即失效，请同步更新客户端。
+- 用户订阅同样遵循这些设置；只选分协议订阅时，聚合地址返回 404。
+- 修改：`tinybox set --sub-mode both --sub-name HK-Home --sub-port random`，或面板第 19 项。
+
 ## 自动识别客户端
 
 `http(s)://HOST:PORT/<token>/`（注意结尾的 `/`）按请求的 User-Agent 返回：

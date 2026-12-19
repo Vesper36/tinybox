@@ -62,10 +62,16 @@ pause() {
 }
 
 # ---------- config store (KEY='value' lines, sourced) ----------
+# (re)load the store; keys removed since the last load (for example by a subshell) are dropped too
+CFG_KEYS=''
 cfg_load() {
+    local k
+    for k in $CFG_KEYS; do unset "$k"; done
+    CFG_KEYS=''
     if [[ -f $TB_CONF ]]; then
         # shellcheck disable=SC1090
         . "$TB_CONF"
+        CFG_KEYS=$(sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' "$TB_CONF" | xargs)
     fi
 }
 
@@ -80,6 +86,7 @@ cfg_set() {
     printf "%s='%s'\n" "$key" "$esc" >>"$tmp"
     chmod 600 "$tmp"; mv -f "$tmp" "$TB_CONF"
     printf -v "$key" '%s' "$val"
+    [[ " $CFG_KEYS " == *" $key "* ]] || CFG_KEYS+=" $key"
 }
 
 cfg_get() {
