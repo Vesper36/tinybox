@@ -479,7 +479,7 @@ TB_UI=text
 wz_out=$(
     # a first installation: no configuration, no users
     for v in $CFG_KEYS; do unset "$v"; done
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     users_count() { echo 0; }
     TB_YES=0
     settings_reset
